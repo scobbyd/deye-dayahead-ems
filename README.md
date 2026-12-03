@@ -124,7 +124,7 @@ tests/               pytest for the core, the writer and the backtest; the golde
 | what | why |
 |---|---|
 | Home Assistant OS, an SSH add-on with `/config` and `/addon_configs` mounted, pyscript (HACS), the EMHASS add-on v0.18.x | the add-on, the scripts, both wrappers, the solver |
-| Solarman (HACS, `davidrapan/ha-solarman`) with the `deye_p3` profile | the inverter's sensors and the nine writable levers |
+| Solarman (HACS, `davidrapan/ha-solarman`) with the `deye_p3` profile | the inverter's sensors and the ten writable levers |
 | Nord Pool (built in) | `nordpool.get_prices_for_date`, `sensor.nord_pool_nl_current_price`, `binary_sensor.nord_pool_nl_tomorrow_price_available` |
 | Solcast PV Forecast (HACS) | the day sensors with `detailedForecast`, and `solcast_solar.query_forecast_data` |
 | EpexPredictor (HACS), recommended | fills the price steps Nord Pool has not published yet. Without it those steps hold the last known price |
@@ -159,7 +159,7 @@ going live, in the checklist under [Going live](#going-live).
    `inverter`, so the entities come out as `sensor.inverter_battery`,
    `number.inverter_battery_max_charging_current` and so on. Another name
    means editing every id in `plant.json` and the YAML hard-codes ([The entity
-   map](#the-entity-map)). Check that the nine levers under [The
+   map](#the-entity-map)). Check that the ten levers under [The
    levers](#the-levers) exist and are
    available: an unavailable lever makes every tick fall back to the baseline.
 4. **The core.** Copy `emhasscore/` to `/config/pyscript_helpers/emhasscore/`
@@ -241,7 +241,7 @@ The `plant` attribute of `sensor.emhass_writer` shows the file in force
 | `pv.solcast_sites` | your Solcast rooftop ids. The planner fetches site `A` per half hour for the microinverter split | must |
 | `tariff` | energy tax, supplier fee, BTW, feed-in fee, for the backtest. The live planner reads helpers | must, for the backtest |
 | `entities` | every hardware and household entity the wrappers read | must, where yours differ |
-| `writer_entities` | the nine levers | must, if your Solarman device is not named `inverter` |
+| `writer_entities` | the ten levers (`program_6_power` is written only under the TOU levers) | must, if your Solarman device is not named `inverter` |
 
 ### The register calibration
 
@@ -277,7 +277,7 @@ otherwise edit them by hand:
 
 | file | hard-coded |
 |---|---|
-| `ha/packages/emhass/emhass_writer.yaml` | the nine lever entities; the baseline values in `script.emhass_deye_baseline`, including 240 A for both clamps; `sensor.inverter_battery`, `sensor.inverter_battery_voltage`, `sensor.inverter_microinverter_power`; `notify.notify` |
+| `ha/packages/emhass/emhass_writer.yaml` | the ten lever entities; the baseline values in `script.emhass_deye_baseline`, including 240 A for both clamps; `sensor.inverter_battery`, `sensor.inverter_battery_voltage`, `sensor.inverter_microinverter_power`; `notify.notify` |
 | `ha/packages/emhass/emhass_pack_temp.yaml` | `sensor.inverter_battery_temperature` |
 | `ha/packages/emhass/emhass_curtailment.yaml` | `sensor.inverter_battery`, `switch.inverter_export_surplus` |
 | `ha/packages/emhass/emhass_prices.yaml` | `sensor.nord_pool_nl_current_price` |
@@ -330,7 +330,7 @@ SOC; in live mode every solve starts from the real pack SOC.
 A tick takes the newest Optimal plan in the archive whose horizon covers now,
 compiles its row now and the row after it into register records
 (`deye.deye_command`, at the loaded pack voltage, with the calibration and the
-charge margin), applies the hold rule and the fallbacks, caps the record with
+charge margin), applies the trade floor and the fallbacks, caps the record with
 the ceilings, and diffs it against what the inverter reports (through the
 phantom guard and the deadbands). Armed, it then writes the ordered list in
 `live`, `off` or a pending restore, and only the ceiling writes in `dry`. It
@@ -352,10 +352,21 @@ The export rule: export shuts only when the all-in sell price is negative and
 the pack is above 90 %. With `input_boolean.emhass_physics_v2` on, the plan's
 battery power is the DC bus and the writer converts it to the port power.
 
+The trade floor: a sale or a grid charge under 60 A is not worth a mode
+switch, so the record that stands stays (`held` true). A small trade that
+continues a standing trade of its own kind is written. A small trade against a
+standing trade of the other kind, or after a standing grid charge, goes to the
+idle record (the `pv_export` record), so a grid charge never outlives the
+plan's charge. One exception covers a slow night charge: a grid charge under
+60 A is written, at 40 A or more, when the run of grid-charge steps it starts
+needs 2 kWh or more, or when a grid charge already stands. Every other step is
+written as compiled.
+
 ### The levers
 
-Nine fields, each one Solarman entity (`writer_entities`). The tier says what
-a field costs if a dead controller leaves it standing.
+Nine fields, each one Solarman entity (`writer_entities`), and a tenth under
+the TOU levers (below). The tier says what a field costs if a dead controller
+leaves it standing.
 
 | field | reference entity | tier | baseline |
 |---|---|---|---|
@@ -377,11 +388,42 @@ that spends money. Restore order is dangerous first: `program_6_soc`,
 back to the baseline first, in restore order, then those leaving it.
 
 The writer never writes four registers: `energy_pattern`,
-`zero_export_power`, `export_surplus_power`, `program_6_power`. Nor does it
-write the time-of-use table. On the reference inverter Time of Use is enabled
+`zero_export_power`, `export_surplus_power`, and, unless the TOU levers are on,
+`program_6_power`. Nor does it write the time-of-use table. On the reference inverter Time of Use is enabled
 and all six program start times read 00:00, so program 6 is the slot in force
 at every hour and `program_6_soc` alone steers grid charging. Set these by
 hand (see [Going live](#going-live)).
+
+#### The TOU levers
+
+`input_boolean.emhass_writer_tou_levers` selects a second lever set. It has no
+`initial`, and the seed script sets it off. With it off, every record is the
+amps record above, byte for byte. With it on, the writer holds and rates the
+pack through the TOU settings, and the discharge clamp stays at 240 A as a
+limiter only:
+
+| | amps (flag off) | TOU levers (flag on) |
+|---|---|---|
+| hold (idle step, the trade floor's idle record) | both clamps at 0 A | `program_6_soc` 100 with grid charging off at 0 A; charge clamp 0 A, discharge clamp 240 A |
+| sale rate | the discharge clamp at the plan's discharge | `program_6_power` at the plan's port power (calibrated to the setting); discharge clamp 240 A |
+| `program_6_power` | never written (12 000 W) | the sale's rate; 12 000 W outside a sale; deadband 1 000 W, a move to or from 12 000 W always written |
+| trade floor | 60 A on the discharge clamp and on the grid current | 3 000 W on `program_6_power`; 60 A on the grid current |
+| grid charge | the grid current is the rate, `program_6_soc` 100 | the same; `program_6_power` stays at 12 000 W |
+| SOC-floor kill | discharge clamp 0 A | Zero Export To Load, peak shaving on, `program_6_power` 12 000 W, grid charging off at 0 A, `program_6_soc` 100; read back after the write |
+| heat cut | a ceiling on the three currents | the two charge currents keep their ceilings; the discharge side is capped through `program_6_power` |
+| tiers | `program_6_soc` dangerous | `program_6_soc` wasteful (with grid charging off it is a hold); `program_6_power` wasteful |
+
+`program_6_power` enters after the discharge clamp and is restored after the
+sale is closed (work mode and peak shaving first), so a restore cut between
+the two cannot sell from the pack. With the flag off, every tick also
+publishes what the TOU levers would write (`shadow_record`, `shadow_diff`) and
+writes none of it. Rollback is the flag off: the next tick diffs back to the
+amps records through the normal write order.
+
+The TOU hold is an on-grid hold only. Off-grid the Deye ignores
+`program_6_soc`, and on the reference site the island took the load at once
+with the hold standing. A write can report success and not land; the next
+tick corrects a normal field, and the TOU kill reads its registers back.
 
 Every write is followed by a readback: the tick polls the entity every 3 s for
 up to 150 s. On the reference unit the Solarman integration echoes a write
@@ -396,12 +438,12 @@ All of these act only while armed.
 
 | layer | what it does |
 |---|---|
-| SOC-floor kill | while the real SOC is under `input_number.emhass_soc_min`, the discharge clamp is held at 0 A, in every mode. Released at the floor plus 2 points. A floor of 0 disables it. A SOC crossing triggers a tick at once |
+| SOC-floor kill | while the real SOC is under `input_number.emhass_soc_min`, the discharge clamp is held at 0 A (under the TOU levers: the TOU hold, see the table above), in every mode. Released at the floor plus 2 points. A floor of 0 disables it. A SOC crossing triggers a tick at once |
 | heat backstop | while the 1 h mean pack temperature (`sensor.emhass_pack_temp_1h`) is at or above `input_number.emhass_heat_cut_c`, the charge clamp, the grid charging current and the discharge clamp are capped at the current that holds the pack port at `input_number.emhass_heat_cut_kw` (rounded down to 5 A), in every mode. Released 1 °C under the cut. 0 kW disables it, which is where an unseeded helper sits |
 | stale plan | a plan whose solve started more than 60 minutes ago, or no plan covering now: the baseline. 60 minutes tolerates one lost refresh |
 | unavailable lever | any lever, or the pack voltage, unavailable: the tick is `degraded` and the record is the baseline |
 | phantom guard | the Solarman settings block now and then returns a cycle of zeros for every register in it. A read that changed with no write of the writer's own since is held at the remembered value for one tick and accepted when the next tick reads it again. A real outside change is acted on one tick late. The memory (`sensor.emhass_writer_memory`) is lost on a restart; the first tick after it runs unguarded |
-| hold rule | an intent reaches the registers only when the plan holds it for two consecutive steps |
+| trade floor | a sale or grid charge under 60 A (3 000 W on `program_6_power` under the TOU levers) keeps the record that stands; see [What one tick does](#what-one-tick-does) |
 | leaving live | switching from `live` to `dry` or `off` writes the baseline, and in `dry` retries it every tick until every field reads back. It never writes the plan's values |
 | ceilings | the two above go through every deadband: a current above its ceiling is always written down, and a ceiling never raises a value that stands lower |
 
@@ -413,15 +455,16 @@ dead pyscript must be undone from YAML. The five automations that write have
 
 | automation | when (armed) | does |
 |---|---|---|
-| `emhass_writer_dead_man` | every 5 minutes: the heartbeat is more than 20 minutes old (a missing heartbeat counts as infinitely old) AND grid charging is on, or work mode is Export First, or program 6 SOC is above 50 | runs `script.emhass_deye_baseline`, notifies |
+| `emhass_writer_dead_man` | every 5 minutes: the heartbeat is more than 20 minutes old (a missing heartbeat counts as infinitely old) AND grid charging is on, or work mode is Export First, or program 6 SOC is above 50 (under the TOU levers only while grid charging does not read off: with the switch off, program 6 SOC 100 is the hold) | runs `script.emhass_deye_baseline`, notifies |
 | `emhass_writer_grid_charge_cap` | every 5 minutes: grid charging on for 35 minutes AND NOT (a heartbeat younger than 16 minutes and the writer's intent `grid_charge`) | runs the baseline script, notifies |
-| `emhass_writer_soc_floor_backstop` | every 5 minutes at :30 s: heartbeat older than 20 minutes, SOC under the floor, discharge clamp above 0 A | sets the discharge clamp to 0 A, notifies. Only lowers |
-| `emhass_writer_heat_backstop` | every 5 minutes at :45 s: heartbeat older than 20 minutes, 1 h pack temperature at or above the cut | caps the three currents at the cut power over the pack voltage (no calibration, rounded down to 5 A), notifies. Only lowers |
+| `emhass_writer_soc_floor_backstop` | every 5 minutes at :30 s: heartbeat older than 20 minutes, SOC under the floor, discharge clamp above 0 A | sets the discharge clamp to 0 A, notifies. Only lowers. Under the TOU levers: grid charging off and its current 0 A, then Zero Export To Load, peak shaving on, program 6 SOC 100 and program 6 power 12 000 W |
+| `emhass_writer_heat_backstop` | every 5 minutes at :45 s: heartbeat older than 20 minutes, 1 h pack temperature at or above the cut | caps the three currents at the cut power over the pack voltage (no calibration, rounded down to 5 A), notifies. Only lowers. Under the TOU levers it caps the two charge currents and program 6 power |
 | `emhass_writer_baseline_on_start` | Home Assistant starts and the mode is not `live` | runs the baseline script |
 | `emhass_writer_growatt_cut_notify` | the microinverter export cut-off turns on, whoever wrote it | notifies only, armed or not |
 
-`script.emhass_deye_baseline` is the manual kill switch: it writes the nine
-levers back to the baseline in restore order, with `continue_on_error` so one
+`script.emhass_deye_baseline` is the manual kill switch: it writes the ten
+levers back to the baseline in restore order (program 6 power 12 000 W before
+the discharge clamp), with `continue_on_error` so one
 unavailable entity does not stop the rest.
 
 While armed, two things happen even in `dry`: a restart of Home Assistant
@@ -437,11 +480,12 @@ memory. The endurance of that memory is not known to this project, so the
 writer keeps the rate low and counts it.
 
 - Nothing is written that already stands (a current within 0,5 A is the same
-  value), and the hold rule keeps one-step intents off the registers.
+  value), and the trade floor keeps small trades off the registers.
 - Deadbands: 20 A on the charge clamp (a clamp below a wanted grid-charge
   current is always raised), 5 A on the discharge clamp (the amps follow the
   sagging measured voltage), 20 A on the grid charging current (a move to or
-  from 0 A is always written). Quantisation is 1 A; a coarser step and a
+  from 0 A is always written), 1 000 W on `program_6_power` under the TOU
+  levers (a move to or from 12 000 W is always written). Quantisation is 1 A; a coarser step and a
   segment-mean mode exist in `writer.WRITER_KNOBS` and are off. These, the
   margins, the stale limit and the export rule are constants in
   `emhasscore/deye.py` and `emhasscore/writer.py`, not helpers.
@@ -453,7 +497,9 @@ writer keeps the rate low and counts it.
 ### Notifications
 
 From the writer (to `entities.notify`, at most one per hour per status): a
-tick with a failed write, and in `live` a tick that is `stale` or `degraded`.
+fault that repeats on the next tick (the same field failed, or the same entity
+unavailable), and a stale plan. A lone readback timeout is usually a Solarman
+settings poll racing the write and does not notify.
 Also the SOC-floor kill and the heat backstop when they trip (the release is
 silent). These two notify only while armed: disarmed, nothing was capped.
 From the YAML (to `notify.notify`): each watchdog when it acts, the
@@ -471,7 +517,9 @@ plant file). Attributes, also one JSON line per tick in
 | `armed`, `plant` | the arming switch; the plant file in force, or null |
 | `tick_ts`, `plan_ts` | the tick time; the solve start of the plan in force |
 | `status` | `ok` (live), `dry`, `off`, `restore`, `stale`, `degraded` |
-| `intent`, `next_intent`, `held` | this step's intent, the next step's, and whether the hold rule fell back to the baseline |
+| `intent`, `next_intent`, `held` | this step's intent, the next step's, and whether the trade floor kept the standing record (or the idle record) instead of the step's own |
+| `grid_run_kwh` | on a grid-charge step: the energy of the plan's grid-charge run from this step on |
+| `levers`, `shadow_record`, `shadow_diff` | the lever set in force (`amps` or `tou`); with the flag off, the TOU record and its diff, written nowhere |
 | `record` | the wanted record's fields that differ from the baseline |
 | `standing`, `suspect` | what the inverter reported after the phantom guard; the reads the guard held back, as `[field, read, memory]` |
 | `diff`, `writes` | field: `[standing, wanted]` for every field that has to move; the ordered write list |
@@ -519,7 +567,7 @@ package touches the inverter.
    stays rare, and that the `writes` per day are a rate you accept. The diff
    is against whatever the inverter holds now, so the first ticks show a
    large one. Run `script.emhass_deye_baseline` once by hand and watch the
-   nine entities read back the baseline (this writes to the inverter).
+   ten entities read back the baseline (this writes to the inverter).
 7. **Live.** Set the mode to `live` at a quiet moment (pack idle, no grid
    charge in the next steps). Watch `written` and `failed`, the levers, the
    pack power and the grid meter through the first planned sale and the
@@ -538,8 +586,8 @@ want the baseline in place.
 
 | file | creates |
 |---|---|
-| `ha/packages/emhass/emhass_writer.yaml` | `input_boolean.emhass_writer_armed`, `input_select.emhass_writer_mode`, `script.emhass_deye_baseline`, the six automations under [The YAML watchdogs](#the-yaml-watchdogs) |
-| `ha/packages/emhass/emhass_helpers.yaml` | `input_boolean.emhass_shadow_enabled` (the planner's master switch: without it no plan is archived and the writer falls back to the baseline), `emhass_ml_enabled` (load model fit and tune; turn on at day 10), `emhass_salderen` (Dutch net metering: energy tax 0 while on), `emhass_physics_v2` (loss map v2 on every solve and in the writer), four `dash_shadow_*` for a private dashboard; the tariff, knob, temperature-ramp and heat-backstop `input_number`s, one line each in `ha/scripts/seed_helpers.sh`; `input_datetime.emhass_soc_target_at`; two A/B scripts |
+| `ha/packages/emhass/emhass_writer.yaml` | `input_boolean.emhass_writer_armed`, `input_boolean.emhass_writer_tou_levers` (the lever set, off = amps), `input_select.emhass_writer_mode`, `script.emhass_deye_baseline`, the six automations under [The YAML watchdogs](#the-yaml-watchdogs) |
+| `ha/packages/emhass/emhass_helpers.yaml` | `input_boolean.emhass_shadow_enabled` (the planner's master switch: without it no plan is archived and the writer falls back to the baseline), `emhass_ml_enabled` (load model fit and tune; turn on at day 10), `emhass_salderen` (Dutch net metering: energy tax 0 while on), `emhass_physics_v2` (loss map v2 on every solve and in the writer), `emhass_deadline_aware` (no solve later than 10 s before the horizon start; a heat-topology solve gets a solver limit that leaves time for the battery-only solve), four `dash_shadow_*` for a private dashboard; the tariff, knob, temperature-ramp and heat-backstop `input_number`s, one line each in `ha/scripts/seed_helpers.sh`; `input_datetime.emhass_soc_target_at`; two A/B scripts |
 | `ha/packages/emhass/emhass_pack_temp.yaml` | `sensor.emhass_pack_temp_1h`, the 1 h mean pack temperature the ramp and the heat backstop read |
 | `ha/packages/emhass/emhass_curtailment.yaml` | `sensor.pv_curtailment_active` (1 when the SOC is above 95 % and export is off), for the PV reconstruction |
 | `ha/packages/emhass/emhass_prices.yaml` | `sensor.emhass_buy_price_now` = (day-ahead + tax + fee) x (1 + BTW), `sensor.emhass_sell_price_now` = (day-ahead - feed-in fee) x (1 + BTW) |

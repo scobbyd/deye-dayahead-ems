@@ -69,5 +69,10 @@ curl -sf -X POST -H "Authorization: Bearer $HA_LLAT" -H "Content-Type: applicati
 curl -sf -X POST -H "Authorization: Bearer $HA_LLAT" -H "Content-Type: application/json" \
   "$HA_URL/api/services/input_select/select_option" \
   -d '{"entity_id":"input_select.emhass_writer_mode","option":"dry"}' >/dev/null && echo "  emhass_writer_mode = dry"
+# The lever set starts at amps: the TOU levers (README.md, "The TOU levers") are
+# a choice you make after live has run on amps.
+curl -sf -X POST -H "Authorization: Bearer $HA_LLAT" -H "Content-Type: application/json" \
+  "$HA_URL/api/services/input_boolean/turn_off" \
+  -d '{"entity_id":"input_boolean.emhass_writer_tou_levers"}' >/dev/null && echo "  emhass_writer_tou_levers = off"
 echo "input_boolean.emhass_shadow_enabled is left as it is; turn it on after the first verified plan"
 echo "input_boolean.emhass_writer_armed is left as it is (off on a fresh install); arm it by hand after the going-live checklist in README.md"

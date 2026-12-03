@@ -98,6 +98,7 @@
     "export_surplus": "switch.inverter_export_surplus",
     "battery_max_charging_current": "number.inverter_battery_max_charging_current",
     "battery_max_discharging_current": "number.inverter_battery_max_discharging_current",
+    "program_6_power": "number.inverter_program_6_power",
     "microinverter_export_cut_off": "switch.inverter_microinverter_export_cut_off",
     "work_mode": "select.inverter_work_mode",
     "grid_peak_shaving": "switch.inverter_grid_peak_shaving",

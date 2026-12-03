@@ -21,6 +21,14 @@ input_boolean:
   emhass_writer_armed:
     name: EMHASS writer armed
     icon: mdi:shield-key
+  # THE LEVER SET (2026-10-21, an internal design note). Off: the amps writer (the discharge clamp holds and
+  # rates the pack), plus a shadow of the TOU records on sensor.emhass_writer.
+  # On: the TOU levers (program 6 SOC 100 with grid charging off holds,
+  # program 6 power rates a sale, the SOC-floor kill is that hold). Rollback
+  # is this switch off. No initial: a new boolean starts off.
+  emhass_writer_tou_levers:
+    name: EMHASS writer TOU levers
+    icon: mdi:timer-cog-outline
 
 input_select:
   emhass_writer_mode:
@@ -80,6 +88,14 @@ script:
           entity_id: number.inverter_battery_max_charging_current
         data:
           value: 240
+      # program 6 power, the TOU levers' sale rate, back to 12 000 after the
+      # sale is closed (RESTORE_ORDER_TOU)
+      - action: number.set_value
+        continue_on_error: true
+        target:
+          entity_id: number.inverter_program_6_power
+        data:
+          value: 12000
       - action: number.set_value
         continue_on_error: true
         target:
@@ -96,6 +112,12 @@ automation:
   # (pyscript not loaded, HA just restarted) reads as infinitely old. Only a
   # standing dangerous or costly register triggers the restore: a dead writer
   # with the baseline standing costs nothing.
+  # Program 6 SOC above 50 under the TOU levers (2026-10-21): with the
+  # grid charging switch OFF it is the hold, and restoring over it would undo
+  # every hold and loop against the SOC-floor backstop, so it triggers only
+  # while the switch is not off (on, or unavailable: review 2026-10-21). With
+  # the flag off it triggers by itself, exactly as before. A dead writer with
+  # a hold standing costs grid import only, by design.
   - id: emhass_writer_dead_man
     alias: "EMHASS - writer dead man: baseline when the heartbeat stops"
     mode: single
@@ -117,9 +139,11 @@ automation:
           - condition: state
             entity_id: select.inverter_work_mode
             state: Export First
-          - condition: numeric_state
-            entity_id: number.inverter_program_6_soc
-            above: 50
+          - condition: template
+            value_template: >
+              {{ states('number.inverter_program_6_soc') | float(0) > 50
+                 and (not is_state('switch.inverter_battery_grid_charging', 'off')
+                      or not is_state('input_boolean.emhass_writer_tou_levers', 'on')) }}
     action:
       - action: script.emhass_deye_baseline
       - action: notify.notify
@@ -169,6 +193,18 @@ automation:
   # above restores the baseline (discharge 240 A), so this runs 30 s after it
   # in the same 5-minute cycle and takes the clamp back to 0 A. It only ever
   # lowers the clamp; the writer releases it at floor + 2 points.
+  # Under the TOU levers (input_boolean.emhass_writer_tou_levers on, the site
+  # 2026-10-21) the kill is the TOU hold, never 0 A: grid charging off, the grid
+  # current to 0, then program 6 SOC 100, in that order (the switch off first, so
+  # a switch left on cannot turn program 6 SOC 100 into a grid charge). It fires
+  # when the hold does not stand (program 6 SOC under the SOC, or the switch
+  # on). The dead man no longer reacts to the hold, so the two cannot fight.
+  # After the hold, program 6 power goes back to 12 000 (2026-10-21): a
+  # sale's rate must not stand as a cap if the grid fails during the hold. In
+  # the same gate the work mode goes to Zero Export To Load and peak shaving
+  # on FIRST, so a 12 000 never raises a standing Export First sale, also when
+  # program 6 SOC 100 does not land. The heat backstop runs 15 s later and
+  # caps program 6 power again when hot.
   - id: emhass_writer_soc_floor_backstop
     alias: "EMHASS - writer SOC-floor backstop: no discharge under the floor without a writer"
     mode: single
@@ -187,21 +223,92 @@ automation:
         value_template: >
           {% set soc = states('sensor.inverter_battery') | float(-1) %}
           {% set floor = states('input_number.emhass_soc_kill') | float(0) * 100 %}
+          {% set p6 = states('number.inverter_program_6_soc') | float(-1) %}
+          {% set held = has_value('number.inverter_program_6_soc') and p6 >= soc
+                        and is_state('switch.inverter_battery_grid_charging', 'off') %}
           {{ soc >= 0 and floor > 0 and soc < floor
-             and states('number.inverter_battery_max_discharging_current') | float(0) > 0 }}
+             and ((is_state('input_boolean.emhass_writer_tou_levers', 'on') and not held)
+                  or (not is_state('input_boolean.emhass_writer_tou_levers', 'on')
+                      and states('number.inverter_battery_max_discharging_current') | float(0) > 0)) }}
     action:
-      - action: number.set_value
-        target:
-          entity_id: number.inverter_battery_max_discharging_current
-        data:
-          value: 0
+      - if:
+          - condition: state
+            entity_id: input_boolean.emhass_writer_tou_levers
+            state: "on"
+        then:
+          - action: switch.turn_off
+            continue_on_error: true
+            target:
+              entity_id: switch.inverter_battery_grid_charging
+          - action: number.set_value
+            continue_on_error: true
+            target:
+              entity_id: number.inverter_battery_grid_charging_current
+            data:
+              value: 0
+          # program 6 SOC 100 only once the import is stopped (review
+          # 2026-10-21): with the switch still on and the current above 0 the
+          # 100 would be a grid charge, so it is skipped and the site is told
+          - if:
+              - condition: or
+                conditions:
+                  - condition: state
+                    entity_id: switch.inverter_battery_grid_charging
+                    state: "off"
+                  - condition: numeric_state
+                    entity_id: number.inverter_battery_grid_charging_current
+                    below: 1
+            then:
+              # the sale closed first, as the writer's kill does: then a 12 000
+              # that lands while program 6 SOC 100 did not cannot raise an
+              # Export First sale
+              - action: select.select_option
+                continue_on_error: true
+                target:
+                  entity_id: select.inverter_work_mode
+                data:
+                  option: Zero Export To Load
+              - action: switch.turn_on
+                continue_on_error: true
+                target:
+                  entity_id: switch.inverter_grid_peak_shaving
+              - action: number.set_value
+                continue_on_error: true
+                target:
+                  entity_id: number.inverter_program_6_soc
+                data:
+                  value: 100
+              - action: number.set_value
+                continue_on_error: true
+                target:
+                  entity_id: number.inverter_program_6_power
+                data:
+                  value: 12000
+            else:
+              - action: notify.notify
+                data:
+                  title: "Battery SOC floor backstop: hold not set"
+                  message: >
+                    Grid charging reads {{ states('switch.inverter_battery_grid_charging') }} at
+                    {{ states('number.inverter_battery_grid_charging_current') }} A after the switch-off,
+                    so program 6 SOC 100 was not written (it would grid charge). SOC
+                    {{ states('sensor.inverter_battery') }} %. Check the inverter.
+        else:
+          - action: number.set_value
+            target:
+              entity_id: number.inverter_battery_max_discharging_current
+            data:
+              value: 0
       - action: notify.notify
         data:
           title: "Battery SOC floor: discharge stopped (backstop)"
           message: >
             SOC {{ states('sensor.inverter_battery') }} % against a floor of
             {{ (states('input_number.emhass_soc_kill') | float(0) * 100) | round(0) }} % and no writer tick
-            since {{ states('sensor.emhass_writer_heartbeat') }}. Discharge clamp set to 0 A. Check pyscript.
+            since {{ states('sensor.emhass_writer_heartbeat') }}.
+            {{ 'TOU hold set (grid charging off, Zero Export To Load, peak shaving on, program 6 SOC 100, program 6 power 12 000 W).'
+               if is_state('input_boolean.emhass_writer_tou_levers', 'on') else 'Discharge clamp set to 0 A.' }}
+            Check pyscript.
 
   # HEAT BACKSTOP without a writer. The writer's ceiling caps charge and
   # discharge at input_number.emhass_heat_cut_kw while the 1 h mean pack
@@ -210,6 +317,13 @@ automation:
   # does, 45 s into the same 5-minute cycle. It only ever lowers a clamp. The
   # amps are the cut power at the pack voltage, without the per-field
   # calibration and rounded down to 5 A, so the cap errs low. 0 kW = off.
+  # Under the TOU levers (input_boolean.emhass_writer_tou_levers on, the site
+  # 2026-10-21) the discharge side is capped through program 6 power, never
+  # the discharge clamp: cap_w is the setting that lets the cut port power out
+  # (the writer's calibrate_program_power, plant.json program_power_offset_w 51,
+  # program_power_a 22, program_power_b 2,6; a test pins it to the writer),
+  # rounded down to 100 W. The two charge currents keep their amp caps
+  # (program 6 power does not cap a grid charge). Flag off: as before.
   - id: emhass_writer_heat_backstop
     alias: "EMHASS - writer heat backstop: cap the battery power when hot without a writer"
     mode: single
@@ -222,6 +336,10 @@ automation:
         {% set kw = states('input_number.emhass_heat_cut_kw') | float(0) %}
         {% set v = states('sensor.inverter_battery_voltage') | float(56) %}
         {{ ((kw * 1000 / (v if v > 40 else 56)) // 5 * 5) | int }}
+      cap_w: >
+        {% set kw = states('input_number.emhass_heat_cut_kw') | float(0) %}
+        {% set w = kw * 1000 - (51 + 22 * kw + 2.6 * kw * kw) %}
+        {{ (((w if w > 0 else 0) | round(0)) // 100 * 100) | int }}
     condition:
       - condition: state
         entity_id: input_boolean.emhass_writer_armed
@@ -233,34 +351,70 @@ automation:
         value_template: >
           {% set t = states('sensor.emhass_pack_temp_1h') | float(-100) %}
           {% set cut = states('input_number.emhass_heat_cut_c') | float(999) %}
+          {% set tou = is_state('input_boolean.emhass_writer_tou_levers', 'on') %}
           {{ states('input_number.emhass_heat_cut_kw') | float(0) > 0 and t >= cut
              and (states('number.inverter_battery_max_charging_current') | float(0) > cap_a
                   or states('number.inverter_battery_grid_charging_current') | float(0) > cap_a
-                  or states('number.inverter_battery_max_discharging_current') | float(0) > cap_a) }}
+                  or (not tou and states('number.inverter_battery_max_discharging_current') | float(0) > cap_a)
+                  or (tou and states('number.inverter_program_6_power') | float(0) > cap_w)) }}
     action:
-      - repeat:
-          for_each:
-            - number.inverter_battery_max_charging_current
-            - number.inverter_battery_grid_charging_current
-            - number.inverter_battery_max_discharging_current
-          sequence:
-            - if:
-                - condition: template
-                  value_template: "{{ states(repeat.item) | float(0) > cap_a }}"
-              then:
-                - action: number.set_value
-                  continue_on_error: true
-                  target:
-                    entity_id: "{{ repeat.item }}"
-                  data:
-                    value: "{{ cap_a }}"
+      - if:
+          - condition: state
+            entity_id: input_boolean.emhass_writer_tou_levers
+            state: "on"
+        then:
+          - repeat:
+              for_each:
+                - number.inverter_battery_max_charging_current
+                - number.inverter_battery_grid_charging_current
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: "{{ states(repeat.item) | float(0) > cap_a }}"
+                  then:
+                    - action: number.set_value
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ repeat.item }}"
+                      data:
+                        value: "{{ cap_a }}"
+          - if:
+              - condition: template
+                value_template: "{{ states('number.inverter_program_6_power') | float(0) > cap_w }}"
+            then:
+              - action: number.set_value
+                continue_on_error: true
+                target:
+                  entity_id: number.inverter_program_6_power
+                data:
+                  value: "{{ cap_w }}"
+        else:
+          - repeat:
+              for_each:
+                - number.inverter_battery_max_charging_current
+                - number.inverter_battery_grid_charging_current
+                - number.inverter_battery_max_discharging_current
+              sequence:
+                - if:
+                    - condition: template
+                      value_template: "{{ states(repeat.item) | float(0) > cap_a }}"
+                  then:
+                    - action: number.set_value
+                      continue_on_error: true
+                      target:
+                        entity_id: "{{ repeat.item }}"
+                      data:
+                        value: "{{ cap_a }}"
       - action: notify.notify
         data:
           title: "Battery heat backstop: power capped (backstop)"
           message: >
             Pack {{ states('sensor.emhass_pack_temp_1h') }} °C (1 h mean) at or above the
             {{ states('input_number.emhass_heat_cut_c') }} °C cut and no writer tick since
-            {{ states('sensor.emhass_writer_heartbeat') }}. Battery currents capped at {{ cap_a }} A. Check pyscript.
+            {{ states('sensor.emhass_writer_heartbeat') }}.
+            {{ 'Charge currents capped at ' ~ cap_a ~ ' A, program 6 power at ' ~ cap_w ~ ' W.'
+               if is_state('input_boolean.emhass_writer_tou_levers', 'on')
+               else 'Battery currents capped at ' ~ cap_a ~ ' A.' }} Check pyscript.
 
   # A restart with the mode off or dry starts from the baseline. In live mode
   # the writer's own startup tick (180 s) re-applies the plan's record.

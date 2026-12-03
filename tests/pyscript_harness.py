@@ -118,8 +118,44 @@ class _Task:
     def unique(self, name, **kwargs):
         self._h.effects.append({"kind": "task.unique", "name": name, "kwargs": dict(kwargs)})
 
+    def create(self, fn, *args, **kwargs):
+        """Run `fn` at once and hold its outcome. A function that raises
+        Hang stays pending (a call that never returns), for task.wait."""
+        return _Done(fn, args, kwargs)
+
+    def wait(self, tasks, timeout=None, **kwargs):
+        """(done, pending) as asyncio.wait returns them; a Hang task is
+        pending, the timeout recorded."""
+        tasks = set(tasks)
+        pending = {t for t in tasks if t.hung}
+        self._h.effects.append({"kind": "task.wait", "timeout": timeout, "pending": len(pending)})
+        return tasks - pending, pending
+
+    def cancel(self, t=None):
+        self._h.effects.append({"kind": "task.cancel"})
+
     def sleep(self, seconds):
         self._h.effects.append({"kind": "task.sleep", "seconds": seconds})
+
+
+class Hang(Exception):
+    """Raised by a stub to stand for a call that never returns (task.create)."""
+
+
+class _Done:
+    def __init__(self, fn, args, kwargs):
+        self.hung, self._exc, self._res = False, None, None
+        try:
+            self._res = fn(*args, **kwargs)
+        except Hang:
+            self.hung = True
+        except Exception as e:          # held for result(), as an asyncio task holds it
+            self._exc = e
+
+    def result(self):
+        if self._exc is not None:
+            raise self._exc
+        return self._res
 
 
 class _Log:
@@ -173,7 +209,7 @@ class Harness:
         self.history: dict = {}
         self.responses: dict = {}
         self.effects: list = []
-        self.hass = types.SimpleNamespace(config=types.SimpleNamespace(time_zone=tz))
+        self.hass = types.SimpleNamespace(config=types.SimpleNamespace(time_zone=tz), data={})
 
     def set_state(self, entity_id, value, attributes=None):
         self.states[entity_id] = (str(value), dict(attributes or {}))

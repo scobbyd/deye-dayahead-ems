@@ -206,8 +206,10 @@ def _integrate_day(starts: list, now: datetime, rows_in_force: list, micro_in_fo
     the virtual pack's history. Returns the per-step lanes under their output names (p_batt_w,
     soc_pct, p_grid_w, p_pv_w, p_load_w, pv_fc_w, load_fc_w, buy, sell,
     cost_eur, pv_curtail_w; None on a step nothing covers) plus n_past,
-    clamped_steps and `measured` (per step: the meter settled it)."""
+    clamped_steps and `measured` (per step: the meter settled it).
+    `act.levers` compiles every step with the writer's lever set (None = amps)."""
     actual_load_w, soc_anchor = act.load_w, act.soc_anchor
+    levers = act.levers or "amps"
     actual_batt_w, actual_grid_w, actual_soc_pct = act.batt_w, act.grid_w, act.soc_pct
     p_batt, soc_pct, p_grid, p_pv, p_load, buy, sell, cost = [], [], [], [], [], [], [], []
     measured = []
@@ -267,7 +269,7 @@ def _integrate_day(starts: list, now: datetime, rows_in_force: list, micro_in_fo
             float(r.get("P_PV_curtailment") or 0.0), pv_v, load_v,
             mic_p, mic_a, soc_before, capacity_kwh, micro_cut=cut_in_force[i],
             sell=float(r["unit_prod_price"]), margin=margin, eta_c=eta_c, eta_d=eta_d,
-            clamp_a=standing)
+            clamp_a=standing, levers=levers)
 
         soc, clamped = integrate_soc(soc, pb, eta_c, eta_d, capacity_kwh)
         if clamped:

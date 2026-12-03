@@ -37,16 +37,24 @@ def emhass_get(base_url: str, path: str, timeout: int = 30) -> tuple[int, object
         return status, body
 
 
-def solve(base_url: str, payload: dict, timeout: int = 180) -> dict:
-    """POST naive-mpc-optim (one retry after 30 s), require last-run ok and newer
-    than the request, then fetch the plan rows. A failed POST carries its HTTP
-    status (400: the add-on rejected the model, infeasible included; 0: no
-    answer or a timeout)."""
+RETRY_SLEEP_S = 30
+
+
+def solve(base_url: str, payload: dict, timeout: int = 180, deadline: datetime | None = None) -> dict:
+    """POST naive-mpc-optim (one retry after RETRY_SLEEP_S), require last-run ok
+    and newer than the request, then fetch the plan rows. A failed POST carries
+    its HTTP status (400: the add-on rejected the model, infeasible included; 0:
+    no answer or a timeout). deadline (UTC): the latest instant a POST may
+    leave; the retry is skipped when it would leave later (the add-on anchors
+    the horizon at the request, so a late retry can only misalign)."""
     requested = datetime.now(timezone.utc) - timedelta(seconds=2)
     t_start = _time.monotonic()
     status, body = emhass_post(base_url, "naive-mpc-optim", payload, timeout)
     if status not in (200, 201):
-        _time.sleep(30)
+        if deadline is not None and datetime.now(timezone.utc) + timedelta(seconds=RETRY_SLEEP_S) > deadline:
+            return {"ok": False, "status": status, "message": f"naive-mpc-optim HTTP {status}: {body[:200]}; "
+                    "no retry before the deadline", "seconds": round(_time.monotonic() - t_start, 1)}
+        _time.sleep(RETRY_SLEEP_S)
         status, body = emhass_post(base_url, "naive-mpc-optim", payload, timeout)
         if status not in (200, 201):
             return {"ok": False, "status": status, "message": f"naive-mpc-optim HTTP {status}: {body[:200]}",

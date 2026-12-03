@@ -237,7 +237,8 @@ def test_trade_floor_writes_every_step_but_a_small_trade():
     rec, held = core.trade_floor(small_sale, _standing_of(CMD_EXPORT))           # continues a standing sale
     assert held is False and rec is small_sale
     rec, held = core.trade_floor(small_gc, _standing_of(CMD_GRID_CHARGE))        # continues a standing grid charge
-    assert held is False and rec is small_gc
+    assert held is False and rec["battery_grid_charging_current"] == max(small_gc["battery_grid_charging_current"],
+                                                                         core.GRID_RUN_MIN_A)   # run floor (2026-11-21)
     for small, st in ((small_sale, CMD_GRID_CHARGE), (small_gc, CMD_EXPORT)):    # against the other trade: idle
         rec, held = core.trade_floor(small, _standing_of(st))
         assert held is True and rec["intent"] == "pv_export"
@@ -425,6 +426,26 @@ def test_append_tick_and_last_counts_round_trip(tmp_path):
     assert core.last_counts(d, local(2026, 9, 29, 0, 5)) == {}                    # two days: nothing to resume
 
 
+def test_a_torn_tail_from_a_power_cut_is_skipped_and_the_next_tick_gets_its_own_line(tmp_path):
+    # 2026-10-21 02:30: the cut landed mid-append; the file ended in 30 NULs
+    # (block padding) and every tick after the reboot died in last_counts.
+    d = str(tmp_path / "writer")
+    doc = core.fold_writes(core.writer_tick("live", STANDING_BASELINE, _step("export", "export"), 51.2, NOW,
+                                            {"work_mode": 3}), [("work_mode", "Export First", 5.0)])
+    path = core.append_tick(d, NOW, doc)
+    with open(path, "ab") as f:
+        f.write(b'{"tick_ts":"2026-09-27T10:45:20+02:00","mo' + b"\x00" * 30)
+    assert core.last_counts(d, NOW + timedelta(hours=1)) == {"work_mode": 4}
+    assert core.day_was_live(d, NOW.date())
+    core.append_tick(d, NOW + timedelta(minutes=30), core.writer_tick("live", STANDING_BASELINE, None, 51.2,
+                                                                       NOW + timedelta(minutes=30), {"work_mode": 5}))
+    assert core.last_counts(d, NOW + timedelta(hours=1)) == {"work_mode": 5}
+    with open(path, "wb") as f:                   # only the torn line: nothing to resume, not a crash
+        f.write(b"\x00" * 30)
+    assert core.last_counts(d, NOW + timedelta(hours=1)) == {}
+    assert not core.day_was_live(d, NOW.date())
+
+
 # ---- a whole day over the real archive -------------------------------------------
 
 def _walk_0905(mode="live"):
@@ -498,7 +519,9 @@ def test_baseline_script_writes_the_registers_in_restore_order_with_baseline_val
     path = pathlib.Path(__file__).resolve().parents[1] / "ha" / "packages" / "emhass" / "emhass_writer.yaml"
     doc = yaml.safe_load(path.read_text())
     seq = doc["script"]["emhass_deye_baseline"]["sequence"]
-    by_entity = {e: f for f, e in core.WRITER_ENTITY.items()}
+    # program 6 power (12 000) is in the kill switch under both lever sets
+    # (2026-10-21): it undoes a tou sale's rate whichever writer died
+    by_entity = {e: f for f, e in core.WRITER_ENTITY_TOU.items()}
     fields = []
     for s in seq:
         eid = s["target"]["entity_id"]
@@ -512,7 +535,7 @@ def test_baseline_script_writes_the_registers_in_restore_order_with_baseline_val
         else:
             assert s["action"] == "select.select_option" and s["data"]["option"] == want, f
         assert s.get("continue_on_error") is True, f
-    assert fields == list(core.RESTORE_ORDER)
+    assert fields == list(core.RESTORE_ORDER_TOU)
     assert doc["input_select"]["emhass_writer_mode"]["options"] == ["dry", "off", "live"]   # dry first: a fresh install writes nothing
     assert "initial" not in doc["input_select"]["emhass_writer_mode"]
     ids = [a["id"] for a in doc["automation"]]
@@ -1295,10 +1318,304 @@ def test_the_soc_floor_backstop_runs_after_the_dead_man_and_only_lowers_the_disc
     assert "seconds" not in dead["trigger"][0] and back["trigger"][0]["seconds"] == 30
     conds = " ".join(c.get("value_template", "") for c in back["condition"])
     assert "emhass_writer_heartbeat" in conds and "input_number.emhass_soc_kill" in conds
-    writes = [a for a in back["action"] if a.get("action") == "number.set_value"]
-    assert writes == [{"action": "number.set_value",
-                       "target": {"entity_id": core.WRITER_ENTITY["battery_max_discharging_current"]},
-                       "data": {"value": 0}}]
+    # the levers flag picks the kill (2026-10-21): off, today's 0 A clamp
+    branch = back["action"][0]
+    assert branch["if"] == [{"condition": "state", "entity_id": "input_boolean.emhass_writer_tou_levers",
+                             "state": "on"}]
+    assert branch["else"] == [{"action": "number.set_value",
+                               "target": {"entity_id": core.WRITER_ENTITY["battery_max_discharging_current"]},
+                               "data": {"value": 0}}]
+
+
+def test_the_tou_soc_floor_backstop_writes_the_hold_switch_off_first():
+    """On: grid charging off, the grid current 0, then program 6 SOC 100, each
+    continue_on_error; the discharge clamp is never touched, and the trigger
+    keys on the hold not standing (program 6 SOC under the SOC or the switch on)."""
+    import pathlib
+    import yaml
+    path = pathlib.Path(__file__).resolve().parents[1] / "ha" / "packages" / "emhass" / "emhass_writer.yaml"
+    autos = {a["id"]: a for a in yaml.safe_load(path.read_text())["automation"]}
+    back = autos["emhass_writer_soc_floor_backstop"]
+    E = core.WRITER_ENTITY_TOU
+    then = back["action"][0]["then"]
+    assert then[:2] == [
+        {"action": "switch.turn_off", "continue_on_error": True, "target": {"entity_id": E["battery_grid_charging"]}},
+        {"action": "number.set_value", "continue_on_error": True,
+         "target": {"entity_id": E["battery_grid_charging_current"]}, "data": {"value": 0}}]
+    # review finding 5: program 6 SOC 100 only once the switch reads off (or the
+    # grid current 0); a failed switch-off plus 100 would be a grid charge
+    gate = then[2]
+    assert gate["if"] == [{"condition": "or", "conditions": [
+        {"condition": "state", "entity_id": E["battery_grid_charging"], "state": "off"},
+        {"condition": "numeric_state", "entity_id": E["battery_grid_charging_current"], "below": 1}]}]
+    # 2026-10-21: after the hold, program 6 power back to 12 000, so a sale's
+    # rate does not stand as a cap if the grid fails in the hold
+    assert gate["then"] == TOU_HOLD_GATE_THEN
+    assert gate["then"][2]["data"]["value"] == core.DEYE_HOLD_SOC_PCT
+    assert gate["then"][3]["data"]["value"] == core.writer_overrides(True)["program_6_power"]
+    assert [a["action"] for a in gate["else"]] == ["notify.notify"]
+    assert "program 6 SOC" in gate["else"][0]["data"]["message"]
+    conds = " ".join(c.get("value_template", "") for c in back["condition"])
+    assert "number.inverter_program_6_soc" in conds and "switch.inverter_battery_grid_charging" in conds
+
+
+def _ha_render(template, states, variables=None):
+    """Render an HA template with states()/is_state()/has_value() over `states`
+    and the automation's `variables`."""
+    jinja2 = pytest.importorskip("jinja2")
+    env = jinja2.Environment()
+
+    def _float(v, default=0.0):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return default
+    env.filters["float"] = _float
+    g = {"states": lambda e: states.get(e, "unknown"), "is_state": lambda e, s: states.get(e) == s,
+         "has_value": lambda e: states.get(e) not in (None, "unknown", "unavailable")}
+    g.update(variables or {})
+    return env.from_string(template).render(**g).strip()
+
+
+@pytest.mark.parametrize("flag, switch, p6, fires", [
+    ("off", "off", "100", True),            # flag off: as strict as main (program 6 SOC above 50 alone)
+    ("off", "unavailable", "100", True),
+    ("on", "off", "100", False),            # flag on: the TOU hold, never undone
+    ("on", "unavailable", "100", True),     # review 2026-10-21: unavailable counts as dangerous
+    ("on", "on", "100", True),
+    ("off", "off", "30", False),
+    ("on", "unavailable", "unavailable", False),   # numeric_state above 50 was false on unavailable too
+])
+def test_the_dead_man_ignores_the_hold_only_under_the_flag_and_reads_unavailable_as_on(flag, switch, p6, fires):
+    """Review finding 6: program 6 SOC above 50 is the TOU hold only with the
+    switch OFF and the flag on; a switch that is on or unavailable keeps it
+    dangerous, and with the flag off the dead man is exactly main's."""
+    import pathlib
+    import yaml
+    path = pathlib.Path(__file__).resolve().parents[1] / "ha" / "packages" / "emhass" / "emhass_writer.yaml"
+    doc = yaml.safe_load(path.read_text())
+    dead = {a["id"]: a for a in doc["automation"]}["emhass_writer_dead_man"]
+    ors = [c for c in dead["condition"] if c.get("condition") == "or"][0]["conditions"]
+    assert ors[:2] == [{"condition": "state", "entity_id": "switch.inverter_battery_grid_charging", "state": "on"},
+                       {"condition": "state", "entity_id": "select.inverter_work_mode", "state": "Export First"}]
+    st = {"input_boolean.emhass_writer_tou_levers": flag, "switch.inverter_battery_grid_charging": switch,
+          "number.inverter_program_6_soc": p6}
+    assert (_ha_render(ors[2]["value_template"], st) == "True") is fires
+
+
+def test_the_tou_flag_has_no_initial():
+    import pathlib
+    import yaml
+    path = pathlib.Path(__file__).resolve().parents[1] / "ha" / "packages" / "emhass" / "emhass_writer.yaml"
+    doc = yaml.safe_load(path.read_text())
+    flag = doc["input_boolean"]["emhass_writer_tou_levers"]
+    assert "initial" not in flag
+    import os
+    with open(os.path.join(os.path.dirname(__file__), "..", "ha", "pyscript", "emhass_writer.py")) as f:
+        wrapper = f.read()
+    assert 'TOU_LEVERS = "input_boolean.emhass_writer_tou_levers"' in wrapper
+
+
+# ---- no YAML safety path caps the discharge clamp under the flag (2026-10-21) ------------
+
+def _yaml(*parts):
+    import pathlib
+    import yaml
+    return yaml.safe_load((pathlib.Path(__file__).resolve().parents[1].joinpath(*parts)).read_text())
+
+
+WRITER_YAML = ("ha", "packages", "emhass", "emhass_writer.yaml")
+DEEP_TEST_YAML = ("packages", "test", "energy", "battery_deep_test", "battery_deep_test.yaml")
+FLAG_ON = {"condition": "state", "entity_id": "input_boolean.emhass_writer_tou_levers", "state": "on"}
+DISCHARGE = "number.inverter_battery_max_discharging_current"
+
+# the flag-off heat backstop action, exactly as it stood before the TOU levers
+AMPS_HEAT_REPEAT = {"repeat": {
+    "for_each": ["number.inverter_battery_max_charging_current", "number.inverter_battery_grid_charging_current",
+                 DISCHARGE],
+    "sequence": [{"if": [{"condition": "template", "value_template": "{{ states(repeat.item) | float(0) > cap_a }}"}],
+                  "then": [{"action": "number.set_value", "continue_on_error": True,
+                            "target": {"entity_id": "{{ repeat.item }}"}, "data": {"value": "{{ cap_a }}"}}]}]}}
+
+
+def _discharge_writes(node, ctx, out):
+    """[ctx] for every action that sets the discharge clamp under 240 A (a
+    set_value on it, or a repeat over it). ctx is "on"/"off" inside an if on
+    the TOU flag, else None."""
+    if isinstance(node, list):
+        for x in node:
+            _discharge_writes(x, ctx, out)
+        return
+    if not isinstance(node, dict):
+        return
+    if node.get("if") == [FLAG_ON]:
+        _discharge_writes(node.get("then"), "on", out)
+        _discharge_writes(node.get("else"), "off", out)
+        return
+    rep = node.get("repeat")
+    if isinstance(rep, dict) and DISCHARGE in (rep.get("for_each") or []):
+        out.append(ctx)
+        return
+    if node.get("action") == "number.set_value" and (node.get("target") or {}).get("entity_id") == DISCHARGE:
+        v = (node.get("data") or {}).get("value")
+        if not (isinstance(v, (int, float)) and float(v) >= 240.0):
+            out.append(ctx)
+    for k, v in node.items():
+        if k not in ("if",):
+            _discharge_writes(v, ctx, out)
+
+
+# The hold under the flag (SOC-floor backstop, deep-test guard): the sale closed
+# first (work mode and peak shaving as the baseline script writes them), then
+# program 6 SOC 100, then program 6 power 12 000. A 12 000 that lands while a
+# program 6 SOC 100 did not can then never raise a standing Export First sale.
+TOU_HOLD_GATE_THEN = [
+    {"action": "select.select_option", "continue_on_error": True,
+     "target": {"entity_id": core.WRITER_ENTITY_TOU["work_mode"]}, "data": {"option": "Zero Export To Load"}},
+    {"action": "switch.turn_on", "continue_on_error": True,
+     "target": {"entity_id": core.WRITER_ENTITY_TOU["grid_peak_shaving"]}},
+    {"action": "number.set_value", "continue_on_error": True,
+     "target": {"entity_id": core.WRITER_ENTITY_TOU["program_6_soc"]}, "data": {"value": 100}},
+    {"action": "number.set_value", "continue_on_error": True,
+     "target": {"entity_id": core.WRITER_ENTITY_TOU["program_6_power"]}, "data": {"value": 12000}}]
+
+
+def _program_power_raises(node, closed, out):
+    """[closed] for every program 6 power write of 12 000, where `closed` says
+    whether a work mode write of Zero Export To Load and a peak shaving
+    switch-on came before it in the same branch (or earlier in an enclosing
+    one). Returns `closed` after the node, for the next sibling."""
+    p6 = core.WRITER_ENTITY_TOU["program_6_power"]
+    if isinstance(node, list):
+        for x in node:
+            closed = _program_power_raises(x, closed, out)
+        return closed
+    if not isinstance(node, dict):
+        return closed
+    tgt = (node.get("target") or {}).get("entity_id")
+    if node.get("action") == "select.select_option" and tgt == core.WRITER_ENTITY_TOU["work_mode"]:
+        return dict(closed, mode=(node.get("data") or {}).get("option") == "Zero Export To Load")
+    if node.get("action") == "switch.turn_on" and tgt == core.WRITER_ENTITY_TOU["grid_peak_shaving"]:
+        return dict(closed, shaving=True)
+    if node.get("action") == "number.set_value" and tgt == p6:
+        # a templated value is the heat backstop's cap_w: written only to LOWER
+        # a standing value, so it cannot raise a sale
+        v = (node.get("data") or {}).get("value")
+        if isinstance(v, (int, float)) and float(v) >= 12000.0:
+            out.append(bool(closed.get("mode") and closed.get("shaving")))
+        return closed
+    for k in ("then", "else", "sequence", "repeat"):        # a branch does not close the sale for its siblings
+        if k in node:
+            _program_power_raises(node[k], closed, out)
+    return closed
+
+
+@pytest.mark.parametrize("parts", [WRITER_YAML, DEEP_TEST_YAML])
+def test_every_yaml_program_power_12000_write_comes_after_the_sale_is_closed(parts):
+    """Coordinator 2026-10-21: in every safety path (the backstops, the deep-test
+    guard, the baseline script) program 6 power 12 000 is written only after
+    work mode Zero Export To Load and peak shaving on in the same branch."""
+    doc = _yaml(*parts)
+    out = []
+    for a in doc.get("automation") or []:
+        _program_power_raises(a["action"], {}, out)
+    for s in (doc.get("script") or {}).values():
+        _program_power_raises(s["sequence"], {}, out)
+    assert out and all(out), out
+
+
+@pytest.mark.parametrize("parts", [WRITER_YAML, DEEP_TEST_YAML])
+def test_every_yaml_discharge_write_under_240_runs_only_with_the_flag_off(parts):
+    doc = _yaml(*parts)
+    out = []
+    for a in doc.get("automation") or []:
+        _discharge_writes(a["action"], None, out)
+    for s in (doc.get("script") or {}).values():
+        _discharge_writes(s["sequence"], None, out)
+    assert out and set(out) == {"off"}, out
+
+
+def _heat_vars(states):
+    back = {a["id"]: a for a in _yaml(*WRITER_YAML)["automation"]}["emhass_writer_heat_backstop"]
+    return back, {k: int(_ha_render(v, states)) for k, v in back["variables"].items()}
+
+
+HEAT_STATES = {"sensor.emhass_pack_temp_1h": "46.0", "input_number.emhass_heat_cut_c": "45.0",
+               "input_number.emhass_heat_cut_kw": "6.0", "sensor.inverter_battery_voltage": "52.4",
+               "input_boolean.emhass_writer_armed": "on", "sensor.emhass_writer_heartbeat": "unknown"}
+
+
+@pytest.mark.parametrize("kw", [3.0, 4.5, 6.0, 8.0, 10.0])
+def test_the_yaml_heat_backstop_program_power_cap_is_the_writers(kw):
+    """The YAML cap_w is the writer's tou heat ceiling on program 6 power (the
+    calibration constants pinned to plant.json, down to 100 W)."""
+    _back, var = _heat_vars(dict(HEAT_STATES, **{"input_number.emhass_heat_cut_kw": str(kw)}))
+    assert var["cap_w"] == core.heat_cut_amps(kw, 52.4, "tou")["program_6_power"]
+    assert var["cap_a"] == int(kw * 1000 / 52.4 // 5 * 5)                  # the amps cap as before
+
+
+@pytest.mark.parametrize("flag, charge, grid, discharge, p6, temp, fires", [
+    ("off", "240", "0", "240", "12000", "46.0", True),      # flag off: as before
+    ("off", "110", "0", "110", "12000", "46.0", False),     # flag off: program 6 power is not looked at
+    ("on", "110", "0", "240", "5700", "46.0", False),       # flag on: the 240 A clamp is not a heat breach
+    ("on", "110", "0", "240", "12000", "46.0", True),       # flag on: program 6 power over the cut
+    ("on", "240", "0", "240", "5700", "46.0", True),        # flag on: the charge clamp over the cut
+    ("on", "110", "240", "240", "5700", "46.0", True),      # flag on: the grid charge over the cut
+    ("on", "240", "240", "240", "12000", "40.0", False),    # cool: nothing
+])
+def test_the_yaml_heat_backstop_triggers_on_the_fields_of_the_flag(flag, charge, grid, discharge, p6, temp, fires):
+    st = dict(HEAT_STATES, **{"input_boolean.emhass_writer_tou_levers": flag, "sensor.emhass_pack_temp_1h": temp,
+                              "number.inverter_battery_max_charging_current": charge,
+                              "number.inverter_battery_grid_charging_current": grid,
+                              DISCHARGE: discharge, "number.inverter_program_6_power": p6})
+    back, var = _heat_vars(st)
+    cond = [c for c in back["condition"] if "emhass_pack_temp_1h" in c.get("value_template", "")][0]
+    assert (_ha_render(cond["value_template"], st, var) == "True") is fires
+
+
+def test_the_yaml_heat_backstop_caps_program_power_under_the_flag_and_the_clamp_without_it():
+    back = {a["id"]: a for a in _yaml(*WRITER_YAML)["automation"]}["emhass_writer_heat_backstop"]
+    branch = back["action"][0]
+    assert branch["if"] == [FLAG_ON]
+    assert branch["else"] == [AMPS_HEAT_REPEAT]                             # flag off: unchanged
+    then = branch["then"]
+    assert DISCHARGE not in str(then)
+    rep = dict(AMPS_HEAT_REPEAT["repeat"], for_each=AMPS_HEAT_REPEAT["repeat"]["for_each"][:2])
+    assert then[0] == {"repeat": rep}                                       # the charge caps stay amps
+    p6 = core.WRITER_ENTITY_TOU["program_6_power"]
+    assert then[1] == {"if": [{"condition": "template",
+                               "value_template": "{{ states('" + p6 + "') | float(0) > cap_w }}"}],
+                       "then": [{"action": "number.set_value", "continue_on_error": True,
+                                 "target": {"entity_id": p6}, "data": {"value": "{{ cap_w }}"}}]}
+    assert [a["action"] for a in back["action"][1:]] == ["notify.notify"]
+
+
+def test_the_deep_test_cell_guard_sets_the_tou_hold_under_the_flag():
+    """Flag on: grid charging off, grid current 0, then (switch off or current
+    under 1 A) program 6 SOC 100 and program 6 power 12 000; the kill to 50 %
+    stays. Flag off: the 0 A discharge write as before."""
+    autos = {a["id"]: a for a in _yaml(*DEEP_TEST_YAML)["automation"]}
+    guard = autos["battery_deep_test_cell_guard"]
+    E = core.WRITER_ENTITY_TOU
+    branch = guard["action"][0]
+    assert branch["if"] == [FLAG_ON]
+    assert branch["else"] == [{"action": "number.set_value", "target": {"entity_id": DISCHARGE},
+                               "data": {"value": 0}}]
+    then = branch["then"]
+    assert then[:2] == [
+        {"action": "switch.turn_off", "continue_on_error": True, "target": {"entity_id": E["battery_grid_charging"]}},
+        {"action": "number.set_value", "continue_on_error": True,
+         "target": {"entity_id": E["battery_grid_charging_current"]}, "data": {"value": 0}}]
+    gate = then[2]
+    assert gate["if"] == [{"condition": "or", "conditions": [
+        {"condition": "state", "entity_id": E["battery_grid_charging"], "state": "off"},
+        {"condition": "numeric_state", "entity_id": E["battery_grid_charging_current"], "below": 1}]}]
+    assert gate["then"] == TOU_HOLD_GATE_THEN
+    assert [a["action"] for a in gate["else"]] == ["notify.notify"]
+    assert DISCHARGE not in str(then)
+    assert guard["action"][1] == {"action": "input_number.set_value",
+                                  "target": {"entity_id": "input_number.emhass_soc_kill"}, "data": {"value": 0.5}}
+    assert guard["action"][2]["action"] == "notify.notify"
 
 
 # ---- export shuts only at a negative sell price with the pack above 90 % (2026-09-27) --
@@ -1415,3 +1732,99 @@ def test_writer_diff_always_moves_a_setpoint_to_the_nameplate_and_down_through_t
     ss = _standing_of(sb)
     assert core.writer_diff(dict(ss, **{C: 225.0}), sb) == {}
     assert core.writer_diff(dict(ss, **{C: 240.0}), dict(sb, **{C: 225.0})) == {}
+
+
+def _fault(mode="live", status="ok", failed=(), unavailable=()):
+    return {"mode": mode, "status": status, "failed": [list(x) for x in failed], "unavailable": list(unavailable)}
+
+
+def test_alert_due_skips_a_single_readback_timeout():
+    doc = _fault(status="degraded", failed=[("program_6_power", 5926.0, None)])
+    assert core.alert_due(doc, [], []) is False
+
+
+def test_alert_due_fires_when_the_same_field_fails_twice():
+    doc = _fault(status="degraded", failed=[("program_6_power", 3578.0, None)])
+    assert core.alert_due(doc, [["program_6_power", 5926.0, None]], []) is True
+
+
+def test_alert_due_ignores_a_different_field_failing_next():
+    doc = _fault(status="degraded", failed=[("work_mode", "Export First", None)])
+    assert core.alert_due(doc, [["program_6_power", 5926.0, None]], []) is False
+
+
+def test_alert_due_fires_on_an_entity_unavailable_two_ticks():
+    doc = _fault(status="degraded", unavailable=["pack_v"])
+    assert core.alert_due(doc, [], ["pack_v"]) is True
+    assert core.alert_due(doc, [], []) is False
+    assert core.alert_due(_fault(mode="dry", status="degraded", unavailable=["pack_v"]), [], ["pack_v"]) is False
+
+
+def test_alert_due_fires_at_once_on_a_stale_plan_in_live():
+    assert core.alert_due(_fault(status="stale"), None, None) is True
+    assert core.alert_due(_fault(mode="dry", status="stale"), None, None) is False
+
+
+def test_alert_due_is_quiet_on_a_clean_tick():
+    assert core.alert_due(_fault(), [["program_6_power", 1.0, None]], ["pack_v"]) is False
+
+
+def _gc_cmd(amps):
+    cmd = core.deye_command(2000.0, -6000.0, 51.2, soc_pct=50.0, sell=0.08, levers="tou")
+    cmd["battery_grid_charging_current"] = float(amps)
+    return cmd
+
+
+def _hold_standing():
+    st = {f: v for f, v in core.idle_record("tou").items() if f in core.writer_fields("tou")}
+    return st
+
+
+def _gc_rows(kws):
+    """Plan rows: a grid charge of kw for each entry (0 = no charge)."""
+    return [{"P_batt": -kw * 1000.0, "P_grid": kw * 1000.0 + 300.0 if kw else 300.0} for kw in kws]
+
+
+def test_grid_run_kwh_sums_the_run_from_the_step_in_force():
+    rows = _gc_rows([1.0, 2.0, 2.0, 0.0, 4.0])
+    assert core.grid_run_kwh({"rows": rows, "index": 1}) == pytest.approx(1.0)
+    assert core.grid_run_kwh({"rows": rows, "index": 0}) == pytest.approx(1.25)
+    assert core.grid_run_kwh({"rows": rows, "index": 3}) == 0.0
+    assert core.grid_run_kwh(None) == 0.0
+
+
+def test_a_small_grid_charge_in_a_long_run_is_written_at_the_run_floor():
+    rec, held = core.trade_floor(_gc_cmd(12), _hold_standing(), levers="tou", run_kwh=10.5)
+    assert held is False
+    assert rec["battery_grid_charging_current"] == core.GRID_RUN_MIN_A
+    assert rec["battery_grid_charging"] is True
+
+
+def test_a_small_grid_charge_in_a_short_run_is_still_held():
+    rec, held = core.trade_floor(_gc_cmd(23), _hold_standing(), levers="tou", run_kwh=0.9)
+    assert held is True
+    assert not rec.get("battery_grid_charging")
+
+
+def test_a_standing_grid_charge_keeps_going_at_the_run_floor_to_the_end_of_the_run():
+    st = dict(_hold_standing(), battery_grid_charging=True, battery_grid_charging_current=40.0)
+    rec, held = core.trade_floor(_gc_cmd(13), st, levers="tou", run_kwh=0.1)
+    assert held is False
+    assert rec["battery_grid_charging_current"] == core.GRID_RUN_MIN_A
+
+
+def test_the_run_floor_never_lowers_a_bigger_small_charge():
+    rec, _ = core.trade_floor(_gc_cmd(48), _hold_standing(), levers="tou", run_kwh=3.0)
+    assert rec["battery_grid_charging_current"] == 48.0
+
+
+def test_the_run_floor_leaves_a_charge_over_the_trade_floor_alone():
+    rec, held = core.trade_floor(_gc_cmd(90), _hold_standing(), levers="tou", run_kwh=0.5)
+    assert (held, rec["battery_grid_charging_current"]) == (False, 90.0)
+
+
+def test_the_run_floor_also_works_on_amps():
+    cmd = core.deye_command(2000.0, -1200.0, 51.2, soc_pct=50.0, sell=0.08)
+    cmd["battery_grid_charging_current"] = 12.0
+    rec, held = core.trade_floor(cmd, {f: core.DEYE_BASELINE[f] for f in core.writer_fields()}, run_kwh=5.0)
+    assert held is False and rec["battery_grid_charging_current"] == core.GRID_RUN_MIN_A

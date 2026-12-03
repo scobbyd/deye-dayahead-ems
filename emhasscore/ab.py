@@ -265,10 +265,12 @@ def _ab_payload(doc: dict, shift: int, overrides: dict, day: date, tz: str, load
 
 
 def _ab_inputs(archive_dir: str, day: date, tz: str, overrides: dict, actuals: dict, cadence_min: int,
-               n_day: int, midnight: datetime) -> tuple[dict | None, list, tuple[str, str] | None]:
+               n_day: int, midnight: datetime,
+               levers: str | None = None) -> tuple[dict | None, list, tuple[str, str] | None]:
     """The walk's inputs in check order: the overrides validated, the actuals
     complete, the executed lane settled, the solves picked. Returns (executed,
-    solves, error) with error = (status, message) on the first failed check."""
+    solves, error) with error = (status, message) on the first failed check.
+    `levers` settles the executed lane with the writer's lever set (None = amps)."""
     bad = ab_validate(overrides)
     if bad:
         return None, [], ("unknown_override", f"unknown override keys: {', '.join(bad)}")
@@ -277,7 +279,8 @@ def _ab_inputs(archive_dir: str, day: date, tz: str, overrides: dict, actuals: d
             return None, [], ("no_actuals", f"{k} missing or not {n_day} steps")
     executed = virtual_day(archive_dir, day, tz, midnight + timedelta(days=1),
                            DayActuals(pv_w=actuals["pv_w"], load_w=actuals["load_w"],
-                                      curtailed=actuals.get("curtailed"), micro_w=actuals.get("micro_w")))
+                                      curtailed=actuals.get("curtailed"), micro_w=actuals.get("micro_w"),
+                                      levers=levers))
     if executed is None or executed["soc_pct"][0] is None:
         return None, [], ("no_chain", "no settled chain covers the day")
     solves = _ab_solves(archive_dir, day, tz, cadence_min)
@@ -357,11 +360,13 @@ def _ab_solve_once(base_url: str, pay: dict, micro: list, cut_ready: bool, today
 def _ab_settle(rows: list, micro: list, micro_cut: list, times: list, t_solve: datetime, t_next: datetime,
                day: date, midnight: datetime, pot: list, load_a: list, mic_a: list, soc: float, settle: str,
                capacity_kwh: float, eta_c: float, eta_d: float, lanes: dict, margin: bool = False,
-               deadband_a: float = DEYE_CLAMP_DEADBAND_A, clamp: dict | None = None) -> float:
+               deadband_a: float = DEYE_CLAMP_DEADBAND_A, clamp: dict | None = None,
+               levers: str | None = None) -> float:
     """Settle the steps this solve is in force for against the real day and
     write them into the lanes. Returns the SOC fraction the next solve starts
     from. `clamp` carries the writer's standing charge clamp and write count
-    across solves ({"a": amps or None, "writes": n})."""
+    across solves ({"a": amps or None, "writes": n}). `levers` compiles each
+    step with the writer's lever set (None = amps)."""
     clamp = clamp if clamp is not None else {"a": None, "writes": 0}
     for k, t in enumerate(times):
         if t < t_solve or t >= t_next or t.date() != day:
@@ -380,7 +385,8 @@ def _ab_settle(rows: list, micro: list, micro_cut: list, times: list, t_solve: d
             clamp["writes"] += wrote
             g, b, c = settle_step(pg, pb, ppv, pl, pc, pot[i], load_a[i], micro[k], mic_a[i], soc,
                                   capacity_kwh, micro_cut=micro_cut[k], sell=float(r["unit_prod_price"]),
-                                  eta_c=eta_c, eta_d=eta_d, margin=margin, clamp_a=clamp["a"])
+                                  eta_c=eta_c, eta_d=eta_d, margin=margin, clamp_a=clamp["a"],
+                                  levers=levers or "amps")
             lanes["clamp_a"][i] = clamp["a"]
         soc, _clamped = integrate_soc(soc, b, eta_c, eta_d, capacity_kwh)
         lanes["soc_pct"][i] = round(soc * 100, 2)
@@ -404,18 +410,20 @@ def _ab_summaries(lanes: dict, executed: dict, n_day: int, capacity_kwh: float,
 
 def ab_walk(archive_dir: str, base_url: str, day_iso: str, tz: str, overrides: dict, actuals: dict,
             cadence_min: int = 30, settle: str = "closed", capacity_kwh: float = CAPACITY_KWH,
-            timeout: int = 180, micro_in_load=None) -> dict:
+            timeout: int = 180, micro_in_load=None, levers: str | None = None) -> dict:
     """One day, one variant. `actuals`: pv_w (measured), load_w, micro_w,
     curtailed (mask), all per 15-minute step of the day. `micro_in_load` pins
     how the Growatt reaches the LP (see lp_lists); None takes the plant's
-    convention. Returns the summary, the settled lanes and the solve log;
-    status != ok explains why not."""
+    convention. `levers` is the writer's lever set on the day (None = amps):
+    the executed lane and the variant both settle through it. Returns the
+    summary, the settled lanes and the solve log; status != ok explains why not."""
     day = date.fromisoformat(day_iso)
     midnight = local_midnight(day, tz)
     n_day = expected_steps(day, tz)
     out = {"status": "", "day": day_iso, "overrides": dict(overrides or {}), "cadence_min": cadence_min,
            "settle": settle, "solves": 0, "seconds": 0.0, "notes": []}
-    executed, solves, error = _ab_inputs(archive_dir, day, tz, overrides, actuals, cadence_min, n_day, midnight)
+    executed, solves, error = _ab_inputs(archive_dir, day, tz, overrides, actuals, cadence_min, n_day, midnight,
+                                         levers=levers)
     if error:
         out.update(status=error[0], message=error[1])
         return out
@@ -447,7 +455,7 @@ def ab_walk(archive_dir: str, base_url: str, day_iso: str, tz: str, overrides: d
         # settle the steps this solve is in force for
         soc = _ab_settle(rows, micro, micro_cut, times, t_solve, t_next, day, midnight, pot, load_a, mic_a, soc,
                          settle, capacity_kwh, *plan_etas({"payload": pay}), lanes, margin=bool(ov.get("margin", SETTLE_MARGIN)),
-                         deadband_a=deadband_a, clamp=clamp)
+                         deadband_a=deadband_a, clamp=clamp, levers=levers)
     summary, executed_summary = _ab_summaries(lanes, executed, n_day, capacity_kwh, day, tz)
     summary["clamp_writes"] = clamp["writes"]
     executed_summary["clamp_writes"] = executed.get("clamp_writes")

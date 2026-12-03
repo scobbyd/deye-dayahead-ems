@@ -610,6 +610,110 @@ def writer_day_0905(core):
     return {"ticks": ticks, "write_counts": counts, "standing_at_end": standing}
 
 
+# ---- the TOU levers (2026-10-21): the flag-on half of the writer pin ------------------
+#
+# The amps cases above stay byte for byte (the flag off); these pin the tou
+# records over the same grids, so a later change to either half shows here.
+
+@case
+def deye_table_tou(core):
+    out = {"constants": {"tier": core.DEYE_TIER_TOU, "hold_soc": core.DEYE_HOLD_SOC_PCT,
+                         "program_power_max_w": core.DEYE_PROGRAM_POWER_MAX_W,
+                         "program_power_db_w": core.DEYE_PROGRAM_POWER_DEADBAND_W},
+           "program_power": [[w, core.calibrate_program_power(w), core.program_power_port_w(w)]
+                             for w in (0.0, 100.0, 371.0, 1078.0, 3000.0, 5223.0, 9495.0, 11670.0, 12000.0, 12500.0)],
+           "commands": [], "responses": [], "settle": []}
+    grid = [(g, b, c, mc) for g in (-3000.0, -50.0, 0.0, 80.0, 2500.0) for b in (-6000.0, -90.0, 0.0, 120.0, 4000.0)
+            for c in (0.0, 1500.0) for mc in (False, True)]
+    for g, b, c, mc in grid:
+        cmd = core.deye_command(g, b, micro_cut=mc, pv_curtail_w=c, levers="tou")
+        out["commands"].append({"in": [g, b, c, mc], "cmd": {k: v for k, v in cmd.items() if k != "tier"}})
+        for pv, mic, load, soc in ((6000.0, 800.0, 400.0, 0.5), (200.0, 0.0, 1500.0, 0.12), (9000.0, 2500.0, 300.0, 0.995)):
+            out["responses"].append({"in": [g, b, c, mc, pv, mic, load, soc],
+                                     "resp": core.deye_response(cmd, pv, mic, load, soc)})
+    for plan in ((0.0, -5000.0, 7000.0, 400.0, 0.0), (2000.0, -3000.0, 1000.0, 400.0, 0.0),
+                 (-4000.0, 3000.0, 1500.0, 400.0, 0.0), (300.0, 0.0, 100.0, 400.0, 0.0), (-2000.0, 0.0, 3000.0, 400.0, 0.0)):
+        for act in ((5000.0, 700.0, 0.0, 0.0), (8000.0, 300.0, 600.0, 900.0), (0.0, 1200.0, 600.0, 0.0)):
+            for soc in (0.5, 0.99):
+                out["settle"].append({"plan": list(plan), "act": list(act), "soc": soc,
+                                      "res": list(core.settle_step(*plan, *act, soc, 48.2, levers="tou"))})
+    return out
+
+
+@case
+def writer_table_tou(core):
+    """writer_table under the TOU levers: the trade floor, the diff against
+    four standings, the write order, a tick in each mode, the kill override."""
+    tou = {"levers": "tou"}
+    now = F.local(2026, 9, 27, 10, 30, 20)
+    fields = core.WRITER_FIELDS_TOU
+    out = {"constants": {"fields": list(fields), "restore": list(core.RESTORE_ORDER_TOU),
+                         "never": list(core.WRITER_NEVER_TOU), "entity": core.WRITER_ENTITY_TOU,
+                         "knobs": core.WRITER_KNOBS_TOU, "trade_floor_w": core.TRADE_FLOOR_W,
+                         "overrides": core.writer_overrides(True)},
+           "held": [], "diffs": [], "ticks": []}
+    grid = [(g, b, c, mc, s) for g in (-3000.0, 0.0, 2500.0) for b in (-6000.0, 0.0, 4000.0)
+            for c in (0.0, 1500.0) for mc in (False, True) for s in (-0.01, 0.08)]
+    cmds = [core.deye_command(g, b, 51.2, micro_cut=mc, pv_curtail_w=c, sell=s, margin=True, levers="tou")
+            for g, b, c, mc, s in grid]
+    for i, cur in enumerate(cmds):
+        prev = cmds[(i * 7 + 3) % len(cmds)]
+        rec, held = core.trade_floor(cur, {f: prev[f] for f in fields}, levers="tou")
+        out["held"].append({"cur": cur["intent"], "standing": prev["intent"], "held": held,
+                            "record": core.off_baseline(rec, "tou")})
+    base = {f: core.DEYE_BASELINE[f] for f in fields}
+    standings = {"baseline": base,
+                 "export": {f: cmds[grid.index((-3000.0, 4000.0, 0.0, False, 0.08))][f] for f in fields},
+                 "grid_charge": {f: cmds[grid.index((2500.0, -6000.0, 0.0, False, 0.08))][f] for f in fields},
+                 "amps_idle": dict({f: core.deye_command(0.0, 0.0, 51.2)[f] for f in core.WRITER_FIELDS},
+                                   program_6_power=12000.0),
+                 "hand_switch": dict(base, battery_grid_charging="on", battery_grid_charging_current="50.0")}
+    for name, st in standings.items():
+        for cmd in cmds:
+            d = core.writer_diff(st, cmd, knobs=tou)
+            out["diffs"].append({"standing": name, "intent": cmd["intent"], "diff": d, "writes": core.order_writes(d)})
+
+    def row(g, b, c=0.0, s=0.08):
+        return {"timestamp": "2026-09-27T08:30:00.000Z", "P_grid": g, "P_batt": b, "P_PV_curtailment": c,
+                "unit_prod_price": s, "SOC_opt": 0.5}
+    steps = {"export": {"row": row(-9000.0, 8000.0), "next_row": row(-6000.0, 5000.0)},
+             "small_export": {"row": row(-2500.0, 2500.0), "next_row": row(0.0, 0.0)},
+             "grid_charge": {"row": row(2000.0, -6000.0), "next_row": row(2000.0, -6000.0)},
+             "idle": {"row": row(-3000.0, 0.0), "next_row": row(-3000.0, 0.0)},
+             "stale": {"row": row(-9000.0, 8000.0), "next_row": row(-9000.0, 8000.0), "stale": True},
+             "none": None}
+    for name, step in steps.items():
+        if step:
+            step = dict({"micro_cut": False, "next_micro_cut": False, "stale": False}, **step,
+                        plan_ts="2026-09-27T10:13:00+02:00", t0="2026-09-27T10:15:00+02:00", n=8, index=0)
+        for mode in ("off", "dry", "live"):
+            for sname, st in standings.items():
+                for kill in (False, True):
+                    doc = core.writer_tick(mode, st, step, 51.2, now, {"work_mode": 1}, knobs=tou,
+                                           ceilings=core.writer_ceilings(soc_floor_tripped=kill, levers="tou"),
+                                           overrides=core.writer_overrides(kill))
+                    out["ticks"].append({"step": name, "mode": mode, "standing": sname, "kill": kill, "doc": doc})
+    return out
+
+
+@case
+def writer_day_0905_tou(core):
+    """writer_day_0905 under the TOU levers: 96 live ticks over the 09-05
+    archive, the standing state following the writes."""
+    standing = {f: core.DEYE_BASELINE[f] for f in core.WRITER_FIELDS_TOU}
+    counts, ticks = {}, []
+    for q in range(96):
+        now = F.local(2026, 9, 5, 0, 0, 20) + timedelta(minutes=15 * q)
+        doc = core.writer_tick("live", standing, core.step_in_force(F.PLANS, now, stale_min=75.0), 51.2, now, counts,
+                               knobs={"levers": "tou"})
+        doc = core.fold_writes(doc, [(f, v, 1.0) for f, v in doc["writes"]])
+        for f, v in doc["writes"]:
+            standing[f] = v
+        counts = doc["write_counts"]
+        ticks.append({k: doc[k] for k in ("tick_ts", "plan_ts", "intent", "next_intent", "held", "record", "writes", "status")})
+    return {"ticks": ticks, "write_counts": counts, "standing_at_end": standing}
+
+
 @case
 def inputs_table(core):
     doc = core.load_plan(os.path.join(F.PLANS, "20260907T143500.json.gz"))

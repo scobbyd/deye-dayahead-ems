@@ -31,10 +31,12 @@ WINDOW_OPTIONAL = ("curtailed", "micro_w")
 _INP_KEYS = {
     "actual_": {"pv_w": "actual_pv_w", "load_w": "actual_load_w", "curtailed": "curtailed",
                 "pv_peak_w": "pv_peak_w", "micro_w": "micro_w", "batt_w": "actual_batt_w",
-                "grid_w": "actual_grid_w", "soc_pct": "actual_soc_pct", "soc_anchor": "soc_anchor"},
+                "grid_w": "actual_grid_w", "soc_pct": "actual_soc_pct", "soc_anchor": "soc_anchor",
+                "levers": "levers"},
     "prev_": {"pv_w": "prev_pv_w", "load_w": "prev_load_w", "curtailed": "prev_curtailed",
               "pv_peak_w": "prev_pv_peak_w", "micro_w": "prev_micro_w", "batt_w": "prev_batt_w",
-              "grid_w": "prev_grid_w", "soc_pct": "prev_soc_pct", "soc_anchor": "prev_soc_anchor"},
+              "grid_w": "prev_grid_w", "soc_pct": "prev_soc_pct", "soc_anchor": "prev_soc_anchor",
+              "levers": "prev_levers"},
 }
 # The fields whose inp key the wrapper has always set, None or not; every
 # other key is in inp only when its field is set.
@@ -49,7 +51,12 @@ class DayActuals:
     pv_peak_w and micro_w for the PV repair, and in live mode the real pack
     (batt_w DC + discharge, grid_w + import, soc_pct) with soc_anchor =
     (step, soc_pct), the step the walk is reset on the real pack. W per step;
-    a None field is a series not measured."""
+    a None field is a series not measured.
+
+    `levers` is the writer's lever set on the day (2026-10-21): "tou"
+    settles every step through the TOU record (deye_command levers="tou"), so
+    the settled lane compiles what the writer writes. None is "amps", and an
+    amps day leaves the inp keys exactly as before (to_inp skips a None)."""
     pv_w: list | None = None
     load_w: list | None = None
     curtailed: list | None = None
@@ -59,21 +66,24 @@ class DayActuals:
     grid_w: list | None = None
     soc_pct: list | None = None
     soc_anchor: tuple | None = None
+    levers: str | None = None
 
     @classmethod
-    def of(cls, act: dict | None, live: bool, soc_anchor: tuple | None = None) -> DayActuals:
+    def of(cls, act: dict | None, live: bool, soc_anchor: tuple | None = None,
+           levers: str | None = None) -> DayActuals:
         """From day_actuals' dict (batt_dc_w becomes batt_w). THE VIRTUAL PACK
         IS RETIRED IN LIVE MODE (2026-09-26): with `live` the past steps
         take the measured pack, meter and SOC, but only when all three series
         are there. The anchor needs `live` only: the writer's switch step does
-        not depend on the recorder."""
+        not depend on the recorder. `levers` is the day's lever set, None for
+        amps (writer.day_levers for a past day, the flag now for today)."""
         a = act or {}
         lanes = {}
         if live and all(a.get(k) is not None for k in ("batt_dc_w", "grid_w", "soc_pct")):
             lanes = {"batt_w": a["batt_dc_w"], "grid_w": a["grid_w"], "soc_pct": a["soc_pct"]}
         return cls(pv_w=a.get("pv_w"), load_w=a.get("load_w"), curtailed=a.get("curtailed"),
                    pv_peak_w=a.get("pv_peak_w"), micro_w=a.get("micro_w"),
-                   soc_anchor=soc_anchor if live else None, **lanes)
+                   soc_anchor=soc_anchor if live else None, levers=levers, **lanes)
 
     @classmethod
     def from_inp(cls, inp: dict, prefix: str) -> DayActuals:

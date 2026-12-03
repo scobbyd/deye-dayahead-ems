@@ -88,6 +88,38 @@ DEYE_GRID_CHARGE_DEADBAND_A = 20.0
 DEYE_CURRENT_QUANT_A = 1.0
 
 
+# THE TOU LEVERS (2026-10-21, spec an internal design note, night trials an internal design note). The 0 A discharge clamp latched as the hold could leave a night island
+# without a source, with nothing left running to open it. The TOU program takes
+# the hold and the rate, and the discharge clamp goes back to being a limiter:
+#   hold   program 6 SOC 100 with the grid charging switch OFF: +6..+9 W measured
+#          in Zero Export To Load and in Export First; off-grid the Deye ignores
+#          the floor and the island takes the load (cut 1). F2: switch ON with
+#          the grid current at 0 A and program 6 SOC 100 imported nothing either
+#          (battery -17 W, meter 596 W against a 609 W load).
+#   rate   program 6 power caps a sale (and a self-supply) at the battery's AC
+#          side; the discharge clamp stands at 240 A. It does NOT cap a grid
+#          charge (11,26 kW measured with 7 000 standing), so a grid charge keeps
+#          its current as the rate and program 6 power stays at 12 000.
+#   kill   the SOC-floor kill is the hold too (writer.writer_overrides), never a
+#          0 A clamp: the hold stopped an Export First sale of 5 kW within 15 s.
+# Behind the `levers` knob: "amps" compiles today's records byte for byte (the
+# golden pin), "tou" the new ones (input_boolean.emhass_writer_tou_levers).
+LEVERS = ("amps", "tou")
+
+
+DEYE_HOLD_SOC_PCT = 100.0       # the hold value (spec section 3, option B): SOC-free, so the compile stays pure
+
+
+DEYE_PROGRAM_POWER_MAX_W = float(PLANT["baseline"]["program_6_power"])   # the baseline and the register maximum the writer uses
+
+
+# The writer's deadband on PROGRAM 6 POWER (2026-10-21, spec 2.3): 1 000 W,
+# the discharge clamp's 20 A band at ~51 V, so a tou sale tracks the plan as
+# closely as an amps sale did for the same writes. A move to or from 12 000 is
+# always written (setpoint_write).
+DEYE_PROGRAM_POWER_DEADBAND_W = 1000.0
+
+
 # THE REGISTERS DELIVER LESS THAN THEY ASK, AND NOT BY A FIXED 3 A (refit
 # 2026-09-29 on 121 binding intervals, 09-26 12:00 to 09-29 22:00; the first
 # trials had read a flat 3 A off four points). Per field:
@@ -119,6 +151,36 @@ def deye_delivered_a(field: str, reg_a: float) -> float:
     if field == "battery_grid_charging_current":
         return reg * DEYE_GRID_CHARGE_GAIN
     return max(0.0, reg - DEYE_CHARGE_SHORT_A)
+
+
+# PROGRAM 6 POWER CAPS THE BATTERY'S AC OUTPUT (measured 2026-10-21 night, Export
+# First, peak shaving off, export surplus power 14 500, clamp 240): setting
+# 300/600/1 000/2 000/5 000/9 000/11 000 W moved the port 371/674/1 078/2 097/
+# 5 223/9 495/11 670 W DC, and 300 W in Zero Export To Load 363 W. The port is
+# the setting plus the battery->AC conversion loss: the loss map v2 fit (37,9 P
+# + 2,6 P^2, deye_own_use.yaml) shaped it and left a fixed part at the low end
+# and a slope at the top, fitted into offset and a (plant.py registers). The
+# writer asks for the setting that moves the plan's port power
+# (writer.calibrate_program_power inverts this); the twin keeps asked = delivered.
+DEYE_PROGRAM_POWER_OFFSET_W = float(PLANT["registers"]["program_power_offset_w"])
+DEYE_PROGRAM_POWER_A = float(PLANT["registers"]["program_power_a"])
+DEYE_PROGRAM_POWER_B = float(PLANT["registers"]["program_power_b"])
+
+
+def program_power_port_w(setting_w: float) -> float:
+    """The pack PORT power (DC, + discharges) that a program 6 power setting
+    lets out: port - (offset + a P + b P^2) = setting with P the port in kW.
+    0 W lets nothing out."""
+    s = float(setting_w)
+    if s <= 0.0:
+        return 0.0
+    a, b = DEYE_PROGRAM_POWER_A, DEYE_PROGRAM_POWER_B
+    c = s + DEYE_PROGRAM_POWER_OFFSET_W
+    k = 1000.0 - a
+    if b <= 0.0:
+        return round(c / k * 1000.0, 1)
+    x = (k - max(k * k - 4.0 * b * c, 0.0) ** 0.5) / (2.0 * b)
+    return round(x * 1000.0, 1)
 
 
 # THE PORT VOLTAGE SAGS UNDER LOAD (measured 2026-09-29): 53,46 -> 52,44 V
@@ -232,6 +294,14 @@ DEYE_TIER = {
 }
 
 
+# THE TOU TIERS (2026-10-21). With the grid charging switch off, program 6
+# SOC above the SOC is a hold, not a grid charge: a dead writer leaving it
+# standing costs grid import of the house load, the same as the 0 A clamp it
+# replaces. Above 50 it is dangerous only together with the switch, which stays
+# dangerous: the switch alone now separates a hold from a grid charge.
+DEYE_TIER_TOU = dict(DEYE_TIER, program_6_soc="wasteful")
+
+
 # The state that must survive a dead controller. Zero Export To Load since the
 # go-live (2026-09-25): the external meter left with the supplier and the internal
 # CTs at the grid port match the fiscal meter to ~20 W. The three fields after
@@ -269,9 +339,14 @@ def export_shuts(sell: float | None, soc_pct: float) -> bool:
 def deye_command(p_grid_w: float, p_batt_w: float, pack_v: float = DEYE_PACK_V,
                  micro_cut: bool = False, target_soc: float | None = None,
                  pv_curtail_w: float = 0.0, sell: float | None = None,
-                 margin: bool = False, soc_pct: float | None = None) -> dict:
+                 margin: bool = False, soc_pct: float | None = None, levers: str = "amps") -> dict:
     """One plan step compiled into the register vocabulary. p_batt_w follows the
     plan's sign: negative charges, positive discharges.
+
+    `levers` (2026-10-21): "amps" is the record below, "tou" moves the
+    idle hold to program 6 SOC 100 with the switch off and a sale's rate to
+    program 6 power (the plan's own watts; the writer calibrates them), with
+    the discharge clamp at 240 A (see LEVERS above).
 
     The intent is read off the plan rather than configured, and it decides where
     a forecast error lands:
@@ -315,6 +390,9 @@ def deye_command(p_grid_w: float, p_batt_w: float, pack_v: float = DEYE_PACK_V,
                      the discharge clamp, or a zero charge clamp. Only these
                      move the pack.
     """
+    if levers not in LEVERS:
+        raise ValueError(f"levers {levers!r}: not one of {LEVERS}")
+    tou = levers == "tou"
     charging = p_batt_w < -DEYE_BATT_DEADBAND_W
     discharging = p_batt_w > DEYE_BATT_DEADBAND_W
     if charging and p_grid_w > DEYE_GRID_DEADBAND_W:
@@ -413,7 +491,14 @@ def deye_command(p_grid_w: float, p_batt_w: float, pack_v: float = DEYE_PACK_V,
         # settlement's delta already books it. The other two stay wide open.
         # With peak shaving ON the inverter sells NOTHING from the pack, so the
         # export intent turns it off and the baseline turns it back on.
-        if intent == "export":
+        if intent == "export" and tou:
+            # THE SALE'S RATE IS PROGRAM 6 POWER (2026-10-21). The plan's
+            # port watts, uncapped, so the twin's tou_cap delivers exactly them;
+            # compile_step turns them into the setting (calibrate_program_power,
+            # at most 12 000). The clamp is the 240 A limiter of the baseline.
+            cmd.update(program_6_power=round(max(0.0, float(p_batt_w)), 1),
+                       work_mode="Export First", grid_peak_shaving=False)
+        elif intent == "export":
             cmd.update(battery_max_discharging_current=deye_amps(p_batt_w, pack_v),
                        work_mode="Export First", grid_peak_shaving=False)
         else:
@@ -447,8 +532,18 @@ def deye_command(p_grid_w: float, p_batt_w: float, pack_v: float = DEYE_PACK_V,
         # the plan held idle: 1,6 kW mean on 09-27 21:10-21:50, the round trip
         # the LP had declined. A zero discharge clamp holds it (-10 W measured
         # 09-26); a dead writer leaving it standing merely imports (wasteful).
-        cmd.update(battery_max_charging_current=0.0, battery_max_discharging_current=0.0,
-                   export_surplus=True)
+        #
+        # UNDER THE TOU LEVERS THE IDLE STEP IS THE HOLD (2026-10-21):
+        # program 6 SOC 100 with the switch off holds the pack (+6..+9 W) and
+        # leaves the 240 A clamp standing, so a grid loss finds a source. The
+        # zero CHARGE clamp stays: a charge clamp cannot darken an island.
+        if tou:
+            cmd.update(battery_max_charging_current=0.0, program_6_soc=DEYE_HOLD_SOC_PCT,
+                       battery_grid_charging=False, battery_grid_charging_current=0.0,
+                       export_surplus=True)
+        else:
+            cmd.update(battery_max_charging_current=0.0, battery_max_discharging_current=0.0,
+                       export_surplus=True)
     # A STEP THAT DECLINES SUN IS A ZERO-EXPORT STEP (2026-09-07). The intent
     # table above reads an idle battery as "sell the sun" and lifts the CT rule,
     # so on a full-pack negative-price afternoon the base run exported what the
@@ -463,7 +558,7 @@ def deye_command(p_grid_w: float, p_batt_w: float, pack_v: float = DEYE_PACK_V,
     if float(pv_curtail_w) > 0 and (soc_pct is None or export_shuts(sell, soc_pct)):
         cmd["export_surplus"] = False
     cmd["intent"] = intent
-    cmd["tier"] = DEYE_TIER
+    cmd["tier"] = DEYE_TIER_TOU if tou else DEYE_TIER
     return cmd
 
 
@@ -511,6 +606,13 @@ def deye_response(cmd: dict, main_pot_w: float, micro_w: float, load_w: float, s
     disch_cap = float(cmd["battery_max_discharging_current"]) * pack_v
 
     gc_target = float(cmd.get("program_6_soc", 5.0)) / 100.0
+    tou_cap = float(cmd.get("program_6_power", 12000.0))
+    # THE TOU HOLD (measured 2026-10-21): program 6 SOC at or above the SOC with
+    # the grid charging switch off holds the pack in every work mode (+6 W in
+    # Zero Export To Load, an Export First sale of 5 kW stopped within 15 s).
+    # The charge and the strings follow the mode's own rules, so the charge
+    # clamp decides what the sun puts in (F1, the hold by day, not measured).
+    hold = not cmd.get("battery_grid_charging") and gc_target >= float(soc)
     if cmd.get("battery_grid_charging") and gc_target > float(soc):
         # The switch and the current are permission and cap; the TOU target
         # decides whether the pack wants charge at all (2026-09-25: 40 A with
@@ -534,15 +636,19 @@ def deye_response(cmd: dict, main_pot_w: float, micro_w: float, load_w: float, s
         # PV beyond load + setpoint charges the pack.
         pv_ac = main_pot + micro
         setp = float(cmd.get("export_surplus_power", 14500.0))
-        tou_cap = float(cmd.get("program_6_power", 12000.0))
         want = max(0.0, (load - pv_ac) if cmd.get("grid_peak_shaving", True) else (setp + load - pv_ac))
-        discharge = min(disch_cap, tou_cap, floor, want)
+        discharge = 0.0 if hold else min(disch_cap, tou_cap, floor, want)
         charge = min(charge_cap, headroom, max(0.0, pv_ac - load - setp))
         pv_main = main_pot
     else:
         surplus = micro + main_pot - load
         charge = min(charge_cap, headroom, max(0.0, surplus))
-        discharge = min(disch_cap, floor, max(0.0, -surplus))
+        # Program 6 power caps the pack in Zero Export To Load too (2026-10-21:
+        # 363 W DC at 300 against a 586 W house). At the 12 000 maximum it caps
+        # nothing (F4: 12 171 W DC came out, the 240 A clamp bound), so a
+        # baseline record settles a deficit above 12 kW exactly as before.
+        p_cap = tou_cap if tou_cap < DEYE_PROGRAM_POWER_MAX_W - 0.5 else disch_cap
+        discharge = 0.0 if hold else min(disch_cap, p_cap, floor, max(0.0, -surplus))
         if cmd.get("export_surplus"):
             pv_main = main_pot                              # the CT rule is lifted
         else:
@@ -560,8 +666,10 @@ def settle_step(plan_grid_w: float, plan_batt_w: float, plan_pv_w: float, plan_l
                 capacity_kwh: float = CAPACITY_KWH, micro_cut: bool = False,
                 sell: float | None = None, margin: bool = False,
                 eta_c: float = ETA_C, eta_d: float = ETA_D,
-                clamp_a: float | None = None) -> tuple[float, float, float]:
+                clamp_a: float | None = None, levers: str = "amps") -> tuple[float, float, float]:
     """One step's closed-loop settlement. Returns (grid_w, batt_w, curtail_w).
+    `levers` compiles both runs with the writer's lever set (deye_command); a
+    tou day settles like an amps day up to the 1 A rounding of a sale.
 
     The plan's own figures moved by the DELTA the virtual inverter produces
     between the plan's inputs and the real ones - never a from-scratch balance,
@@ -587,12 +695,13 @@ def settle_step(plan_grid_w: float, plan_batt_w: float, plan_pv_w: float, plan_l
     uses: charge beyond headroom goes to the meter when export pays and to the
     strings when it does not, discharge below the floor comes back from the
     meter, and the walk lands exactly on the limit instead of clamping."""
-    cmd = deye_command(plan_grid_w, plan_batt_w, micro_cut=micro_cut, pv_curtail_w=plan_curtail_w, sell=sell)
+    cmd = deye_command(plan_grid_w, plan_batt_w, micro_cut=micro_cut, pv_curtail_w=plan_curtail_w, sell=sell,
+                       levers=levers)
     base = deye_response(cmd, max(0.0, plan_pv_w - micro_plan_w), micro_plan_w,
                          plan_load_w, soc, capacity_kwh)
     if margin:
         cmd = deye_command(plan_grid_w, plan_batt_w, micro_cut=micro_cut, pv_curtail_w=plan_curtail_w,
-                           sell=sell, margin=True)
+                           sell=sell, margin=True, levers=levers)
     if clamp_a is not None:
         # THE STANDING REGISTER (2026-09-08). The writer rewrites the charge
         # clamp only when the wanted value has moved by more than the deadband,
@@ -647,7 +756,7 @@ def integrate_soc(soc: float, batt_w: float, eta_c: float, eta_d: float,
 def settle_slice(compact: dict, pv_w, load_w, micro_w=None,
                  capacity_kwh: float = CAPACITY_KWH,
                  eta_c: float = ETA_C, eta_d: float = ETA_D, margin: bool = SETTLE_MARGIN,
-                 deadband_a: float = DEYE_CLAMP_DEADBAND_A) -> dict | None:
+                 deadband_a: float = DEYE_CLAMP_DEADBAND_A, levers: str = "amps") -> dict | None:
     """A compact day slice re-settled against what actually happened. Same shape
     in, same shape out, so every consumer is unchanged.
 
@@ -684,7 +793,7 @@ def settle_slice(compact: dict, pv_w, load_w, micro_w=None,
                               float(pc_in[i]), float(pv_w[i]), float(load_w[i]),
                               float(mic_plan[i]), float(mic[i]), soc, capacity_kwh,
                               micro_cut=cut, sell=s_i, margin=margin, eta_c=eta_c, eta_d=eta_d,
-                              clamp_a=standing)
+                              clamp_a=standing, levers=levers)
         soc, _clamped = integrate_soc(soc, b, eta_c, eta_d, capacity_kwh)
         grid.append(round(g, 1)); batt.append(round(b, 1))
         curt.append(round(c, 1)); socs.append(round(soc * 100, 2)); clamps.append(standing)

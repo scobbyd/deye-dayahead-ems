@@ -89,6 +89,25 @@ AC_CIRCUITS = {"living": "sensor.input_8", "upstairs": "sensor.input_6"}   # IoT
 ZONE_SENSORS = {"living": "sensor.env4_temperature", "bedroom": "sensor.env3_temperature", "study": "sensor.env1_temperature"}
 WEATHER_FC = "sensor.heating_weather_forecast"            # Met.no hourly forecast, attribute `forecast`
 OUTDOOR_NOW = "sensor.outdoor_temperature"
+# The units behind the topology sources: a unit in heat mode is a running
+# source (def_current_state), so the LP continues its block instead of
+# charging a start at step 0 every quarter (the 2026-10-17 cycling).
+LIVING_UNIT = "climate.living_room_room_temperature"
+# The local living executor (handoff 2026-10-22-daikin-local-writer.md): while it
+# owns the unit (attribute owner "local") its block state is the running flag and
+# its last_changed the block start or stop. Onecta lags a local write up to 30 min.
+LIVING_EXECUTOR = "sensor.heating_living_executor"
+LIVING_EXECUTOR_STATES = ("idle", "running", "cooldown")
+# On: no solve leaves later than core.POST_MARGIN_S before the horizon start
+# (core.solve_deadline). Off or absent: the solve chain as before 2026-10-22.
+DEADLINE_AWARE = "input_boolean.emhass_deadline_aware"
+UPSTAIRS_UNITS = ("climate.bedroom_room_temperature", "climate.study_room_temperature", "climate.attic_room_temperature")
+PELLET_RUNNING = "binary_sensor.pellet_stove_running"
+# The settled living start (core.living_start_estimate): env4 reads high in the
+# living unit's air stream, so while the unit heats and for the settle window
+# after, the start is min(chained plan, raw env4). Off = raw env4, as before.
+LIVING_SMOOTHING = "input_boolean.heating_living_start_smoothing"
+LIVING_SETTLE = "input_number.heating_living_settle_min"
 # The series core.day_actuals and core.window_actuals read, by the key they
 # return them under (imp and exp, the meter's kW halves, come back as grid_w).
 DAY_SERIES = {"pv_w": ACTUAL_PV, "load_w": ACTUAL_LOAD, "imp": ACTUAL_GRID_IMP, "exp": ACTUAL_GRID_EXP,
@@ -141,6 +160,19 @@ def _day_was_live(day):
     return task.executor(core.day_was_live, WRITER_DIR, day)
 
 
+def _day_levers(day, past=False):
+    """The writer's lever set the settled lane compiles (2026-10-21):
+    "tou" or None (amps). Today is the flag now
+    (input_boolean.emhass_writer_tou_levers, missing = amps); a `past` day is
+    what the writer's archive says it ran (core.day_levers)."""
+    if not past:
+        try:
+            return "tou" if state.get("input_boolean.emhass_writer_tou_levers") == "on" else None
+        except Exception:              # pyscript raises NameError on a missing entity; no helper means amps
+            return None
+    return task.executor(core.day_levers, WRITER_DIR, day)
+
+
 def _soc_anchor(day, act, live=None):
     """LIVE MODE ANCHORS THE SETTLED CHAIN ON THE REAL PACK (spec 3.6). The
     writer drops /config/emhass/writer/anchor.json when the mode goes live; on
@@ -162,9 +194,11 @@ def _day_record(day, act, live=None):
     (THE VIRTUAL PACK IS RETIRED IN LIVE MODE, the site 2026-09-26). `live`
     overrides the mode-now test for a past day: yesterday keeps the real pack
     after the midnight rollover (2026-09-27: the first live day went back to
-    the virtual pack at 00:13)."""
+    the virtual pack at 00:13). The record carries the day's lever set
+    (_day_levers), so every settled lane compiles what the writer wrote."""
+    levers = _day_levers(day, past=live is not None)
     live = _writer_live() if live is None else live
-    return core.DayActuals.of(act, live, _soc_anchor(day, act, live=live))
+    return core.DayActuals.of(act, live, _soc_anchor(day, act, live=live), levers=levers)
 
 
 REBALANCE_TOP_HOURS = "sensor.emhass_rebalance_top_hours"
@@ -374,11 +408,17 @@ def _living_sched():
             "holiday_c": _num("input_number.heating_target_holiday", 11.0),
             "night_floor_c": 10.0,
             "slots": {s: _text(f"input_datetime.heating_slot_{s}_start", d)[:5]
-                      for s, d in (("morning", "07:00"), ("day", "09:00"), ("evening", "17:00"), ("night", "23:00"))},
-            "targets": {dt: {s: _num(f"input_number.heating_target_{dt}_{s}", 18.0) for s in ("morning", "day", "evening")}
+                      for s, d in (("morning", "07:00"), ("late_morning", "09:00"), ("day", "11:00"),
+                                   ("evening", "17:00"), ("night", "23:00"))},
+            "targets": {dt: {s: _num(f"input_number.heating_target_{dt}_{s}", 18.0)
+                             for s in ("morning", "late_morning", "day", "evening")}
                         for dt in ("weekday", "weekend")},
             "away": _text("sensor.heating_away", "false") == "true",
-            "away_offset_k": _num("input_number.heating_target_presence_away_offset", -3.0)}
+            "away_offset_k": _num("input_number.heating_target_presence_away_offset", -3.0),
+            # the legacy schedule's day type comes from the workday sensor
+            # (workdays mon-thu: Friday is a weekend day); the planner must
+            # agree with the executor over the whole horizon
+            "workdays": _attr("binary_sensor.workday_sensor", "workdays")}
 
 
 def _upstairs_sched(living):
@@ -436,8 +476,55 @@ def _thermal_inp():
         return {"enabled": False, "error": repr(e)}
 
 
+def _any_heating(entity_ids):
+    """True when any of the climate entities is in heat mode. A plain loop:
+    pyscript's interpreter has no generator expressions (ast_generatorexp)."""
+    for e in entity_ids:
+        if _text(e, "off") == "heat":
+            return True
+    return False
+
+
+def _minutes_since_changed(entity_id, now):
+    """Minutes since the entity's state last changed, or None when unreadable.
+    An HA restart resets last_changed: core.living_start_estimate bounds that."""
+    try:
+        changed = state.get(f"{entity_id}.last_changed")
+        return max(0.0, (now - changed).total_seconds() / 60.0)
+    except Exception:
+        return None
+
+
+def _living_unit():
+    """(heating, entity whose last_changed dates the last start or stop): the
+    local executor while it owns the living unit, else the Onecta entity."""
+    ex = _text(LIVING_EXECUTOR, None)
+    if ex in LIVING_EXECUTOR_STATES and _attr(LIVING_EXECUTOR, "owner") == "local":
+        return ex == "running", LIVING_EXECUTOR
+    return _text(LIVING_UNIT, "off") == "heat", LIVING_UNIT
+
+
+def _living_start():
+    """The living start temperature and how it was found (core.living_start_estimate).
+    The unit state and its last_changed come from HA, the chained plan from the
+    archive (task.executor). A pellet session with the unit off keeps raw env4
+    once the unit has settled: the stove is out of scope. Never raises."""
+    raw = _num(ZONE_SENSORS["living"], None)
+    heating, unit = _living_unit()
+    now = _now()
+    since = None if heating else _minutes_since_changed(unit, now)
+    try:
+        return task.executor(core.living_start_from_archive, ARCHIVE, raw, heating, since, now,
+                             _num(LIVING_SETTLE, None), _text(LIVING_SMOOTHING, "off") == "on")
+    except Exception as e:
+        log.warning(f"emhass: living start estimate failed, raw env4: {e!r}")
+        return {"start_c": raw, "raw_c": raw, "chained_c": None, "source": "fallback:error",
+                "settle_min": core.LIVING_SETTLE_MIN}
+
+
 def _thermal_inp_read():
     living = _living_sched()
+    start = _living_start()
     return {"enabled": True, "constants": core.load_thermal(),
             "band_k": _num("input_number.heating_bank_band_k", 3.0),
             "caps": {"hp_living_w": _num("input_number.heating_hp_living_cap_w", 1450.0),
@@ -446,15 +533,20 @@ def _thermal_inp_read():
                            "pellet": _num("input_number.heating_pellet_startup_ct", 10.0)},
             "pellet": {"available": _text("input_boolean.heating_pellet_available", "off") == "on",
                        "cost_ct_kwh": _num("input_number.heating_pellet_cost_per_kwh", 8.0)},
-            "living": {"start_c": _num(ZONE_SENSORS["living"], None), "sched": living,
-                       "ceiling_c": _num("input_number.heating_bank_ceiling_c", None)},
+            "living": {"start_c": start["start_c"], "start": start, "sched": living,
+                       "ceiling_c": _num("input_number.heating_bank_ceiling_c", None),
+                       "solar_gain_m2": _num("input_number.heating_living_solar_gain_m2", 0.0)},
             "upstairs": {"enabled": _text("input_boolean.heating_upstairs_enabled", "off") == "on",
                          "start_c": _mean([_num(ZONE_SENSORS["bedroom"], None), _num(ZONE_SENSORS["study"], None)]),
                          "sched": _upstairs_sched(living)},
+            "running": {"hp_living": _living_unit()[0],
+                        "hp_multi": _any_heating(UPSTAIRS_UNITS),
+                        "pellet": _text(PELLET_RUNNING, "off") == "on"},
             "weather": {"points": _forecast_points(), "now_c": _num(OUTDOOR_NOW, None)}}
 
 
-THERMAL_BRIEF = ("sent", "reason", "fallback", "clamped", "upstairs", "living_ceiling_c")
+THERMAL_BRIEF = ("sent", "reason", "fallback", "clamped", "upstairs", "living_ceiling_c", "living_solar_gain_m2",
+                 "def_current_state", "living_start")
 
 
 def _thermal_brief(th):
@@ -557,6 +649,8 @@ def _plan_day(dry_run=False):
     if inp["thermal"].get("enabled") and "load_days" in inp:
         inp["ac_days_by_zone"] = _ac_history_by_zone(today)
         inp["ac_now_w_by_zone"] = {zone: _num(e, 0.0) for zone, e in AC_CIRCUITS.items()}
+    if _text(DEADLINE_AWARE, "off") == "on":
+        inp["deadline_aware"] = True
     res = task.executor(core.run_plan, inp)
     keys = ("ok", "message", "t0", "n", "n_predicted_steps", "pv_gap_steps", "optim_status", "cost_eur",
             "seconds", "archive_path", "prices_predicted", "soc_source", "load_source", "load_ref_days",
@@ -671,6 +765,8 @@ def _ladder_inputs(day):
     # actual rung takes the live anchor and the measured lanes.
     rec = _day_record(day, act, _day_was_live(day))
     marks = {"anchor": rec.soc_anchor, "measured": rec.measured}
+    if rec.levers:                     # amps adds no key: the ladder reads a missing one as amps
+        marks["levers"] = rec.levers
     w = task.executor(core.ladder_windows, ARCHIVE, day.isoformat(), TZ_NAME)
     if not w:
         return {"day": act, "win1": None, "win2": None, **marks}
@@ -919,12 +1015,15 @@ def emhass_ab(start, end=None, label="ab", overrides=None, from_live=False, cade
     days, base_days, t_all = [], [], _now()
     while d <= last:
         act = _actuals_15min(d)
+        # the day's lever set (a past day: the writer's archive); amps passes nothing
+        lv = _day_levers(d, past=d < _now().date())
+        kw = {"levers": lv} if lv else {}
         r = task.executor(core.ab_walk, ARCHIVE, BASE, d.isoformat(), TZ_NAME, ov, act, int(cadence_min), str(settle),
-                          core.CAPACITY_KWH)
+                          core.CAPACITY_KWH, **kw)
         days.append(r)
         if baseline:
             b = task.executor(core.ab_walk, ARCHIVE, BASE, d.isoformat(), TZ_NAME, {}, act, int(cadence_min),
-                              str(settle), core.CAPACITY_KWH)
+                              str(settle), core.CAPACITY_KWH, **kw)
             base_days.append(b)
         log.info(f"emhass: ab {label} {d}: {r['status']} " + (str(r.get("summary")) if r["status"] == "ok" else str(r.get("message"))))
         d += timedelta(days=1)

@@ -3102,11 +3102,13 @@ def test_pyscript_wrapper_has_no_generator_expressions():
     """pyscript's AST walker raises NotImplementedError on ast_generatorexp; a
     genexp in the wrapper is a runtime failure that no local test would show
     (2026-09-07: the A/B totals died on one after ten minutes of solves)."""
-    import ast, os
-    path = os.path.join(os.path.dirname(__file__), "..", "ha", "pyscript", "emhass_shadow.py")
-    tree = ast.parse(open(path).read())
-    offenders = [n.lineno for n in ast.walk(tree) if isinstance(n, ast.GeneratorExp)]
-    assert offenders == [], f"generator expressions at lines {offenders}"
+    import ast, glob, os
+    folder = os.path.join(os.path.dirname(__file__), "..", "..", "..", "pyscript")
+    offenders = []
+    for path in sorted(glob.glob(os.path.join(folder, "*.py"))):   # every wrapper, not just the planner (2026-10-17: the follower reads too)
+        tree = ast.parse(open(path).read())
+        offenders += [f"{os.path.basename(path)}:{n.lineno}" for n in ast.walk(tree) if isinstance(n, ast.GeneratorExp)]
+    assert offenders == [], f"generator expressions at {offenders}"
 
 
 def test_ab_store_and_load_roundtrip(tmp_path):

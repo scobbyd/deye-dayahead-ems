@@ -66,6 +66,18 @@ DEFAULTS = {
         "discharge_short_icpt_a": 0.2,
         "grid_charge_gain": 0.951,
         "charge_short_a": 1.0,
+        # Program 6 power (the TOU levers' sale rate, deye.program_power_port_w):
+        # the setting caps the battery's AC output, the port moves the setting
+        # plus offset + a * P + b * P^2 (W, P the port in kW). Fit 2026-10-21 on
+        # the night sweep 300 to 11 000 W (Export First) and 300 W in Zero Export
+        # To Load: the loss map v2 battery->AC fit (37,9 P + 2,6 P^2) alone left
+        # +57..-126 W, so a is 37,9 less a fitted 15,9 W/kW and the offset the
+        # fixed part at the low end; residuals within 15 W on all eight points.
+        # 12 000 W (12 171 W DC) is not fitted: the 240 A limiter binds there,
+        # and 12 000 is the full-power value the writer passes through.
+        "program_power_offset_w": 51.0,
+        "program_power_a": 22.0,
+        "program_power_b": 2.6,
     },
     "baseline": {
         # The register state the writer returns the inverter to (off mode, a
@@ -153,6 +165,7 @@ DEFAULTS = {
         "battery_grid_charging_current": "number.inverter_battery_grid_charging_current",
         "battery_grid_charging": "switch.inverter_battery_grid_charging",
         "program_6_soc": "number.inverter_program_6_soc",
+        "program_6_power": "number.inverter_program_6_power",   # written under the TOU levers only (writer.py)
     },
 }
 

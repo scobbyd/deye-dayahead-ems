@@ -1,5 +1,5 @@
 """thermal.py: the house as a second battery. Pure functions over plain data."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -67,6 +67,35 @@ def test_floor_schedule_follows_slots_and_day_type():
     assert f[44] == 19.0                    # 17:00 weekday evening
     assert f[68] == 10.0                    # 23:00 night
     assert f[-1] == 10.0                    # Saturday 05:45 still night
+
+
+def test_floor_schedule_late_morning_slot():
+    # 2026-11-02 live layout: morning 07, late_morning 09 (19,0), day 11
+    sched = dict(SCHED, slots={"morning": "07:00", "late_morning": "09:00", "day": "11:00",
+                               "evening": "17:00", "night": "23:00"},
+                 targets={dt: dict(SCHED["targets"][dt], late_morning=19.0)
+                          for dt in ("weekday", "weekend")})
+    f = core.floor_schedule(local(2026, 10, 9, 6, 0), 96, AMS, sched)   # Friday from 06:00
+    assert f[4] == 18.0                     # 07:00 morning
+    assert f[11] == 18.0                    # 08:45 morning
+    assert f[12] == 19.0                    # 09:00 late morning
+    assert f[19] == 19.0                    # 10:45 late morning
+    assert f[20] == 18.5                    # 11:00 day
+    # a late_morning start at or before the morning start is ignored
+    bad = dict(sched, slots=dict(sched["slots"], late_morning="06:00"))
+    f = core.floor_schedule(local(2026, 10, 9, 6, 0), 96, AMS, bad)
+    assert f[0] == 10.0 and f[12] == 18.0
+
+
+def test_floor_schedule_day_type_follows_the_workday_list():
+    # Friday 2026-10-16 12:00: a weekend day when the workday sensor's list has no fri
+    t0 = local(2026, 10, 16, 12, 0)
+    assert core.floor_schedule(t0, 1, AMS, SCHED)[0] == SCHED["targets"]["weekday"]["day"]
+    sched = dict(SCHED, workdays=["mon", "tue", "wed", "thu"])
+    assert core.floor_schedule(t0, 1, AMS, sched)[0] == SCHED["targets"]["weekend"]["day"]
+    # Saturday stays a weekend day, Monday a weekday, with the list
+    assert core.floor_schedule(local(2026, 10, 17, 12, 0), 1, AMS, sched)[0] == SCHED["targets"]["weekend"]["day"]
+    assert core.floor_schedule(local(2026, 10, 19, 12, 0), 1, AMS, sched)[0] == SCHED["targets"]["weekday"]["day"]
 
 
 def test_floor_schedule_holiday_is_flat():
@@ -170,6 +199,45 @@ def test_heat_topology_two_zones_two_sources_no_pellet():
     assert topo["sources"][0]["nominal_power"] == 1450 and topo["sources"][0]["electric"] is True
     assert "cost_tracks" not in topo
     assert len(info["outdoor_c"]) == 96
+
+
+def test_heat_topology_living_solar_gain_knob():
+    t0 = local(2026, 10, 10, 10, 0)
+    th = _th()
+    th["living"] = dict(th["living"], solar_gain_m2=3.5)
+    topo, info = core.heat_topology(th, t0, 96, AMS, 0.10)
+    living = topo["storage"][0]
+    assert living["window_area"] == 3.5 and living["shgc"] == 1.0
+    assert info["living_solar_gain_m2"] == 3.5
+    assert "window_area" not in topo["storage"][1]                 # upstairs untouched
+    for off in (0.0, None, "unknown", float("nan")):
+        th["living"] = dict(th["living"], solar_gain_m2=off)
+        topo, info = core.heat_topology(th, t0, 96, AMS, 0.10)
+        assert "window_area" not in topo["storage"][0] and "shgc" not in topo["storage"][0]
+        assert info["living_solar_gain_m2"] is None
+
+
+def test_heat_topology_running_units_become_def_current_state():
+    """2026-10-17: the living unit cycled on/off every quarter because each
+    re-solve charged a start at step 0 and shuffled the block. A running
+    source goes out as def_current_state True (flow order), a missing or
+    absent reading as False; the stripped fallback drops the list."""
+    t0 = local(2026, 10, 10, 10, 0)
+    topo, info = core.heat_topology(_th(running={"hp_living": True, "hp_multi": False}), t0, 96, AMS, 0.10)
+    assert info["def_current_state"] == [True, False]
+    p = core.apply_thermal({"prediction_horizon": 96}, topo, info)
+    assert p["def_current_state"] == [True, False]
+    assert core.relax_topology(p)["def_current_state"] == [True, False]
+    assert "def_current_state" not in core.strip_topology(p) and "def_current_state" in p
+    topo, info = core.heat_topology(_th(pellet={"available": True, "cost_ct_kwh": 8.0}, running={"pellet": True}),
+                                    t0, 96, AMS, 0.10)
+    assert info["def_current_state"] == [False, False, True]
+    topo, info = core.heat_topology(_th(), t0, 96, AMS, 0.10)
+    assert info["def_current_state"] == [False, False]
+    assert core.apply_thermal({}, topo, info)["def_current_state"] == [False, False]
+    th = _th(); th["upstairs"]["start_c"] = None
+    topo, info = core.heat_topology(dict(th, running={"hp_living": True, "hp_multi": True}), t0, 96, AMS, 0.10)
+    assert info["def_current_state"] == [True]                      # one source, one entry
 
 
 def test_heat_topology_pellet_joins_when_available():
@@ -473,9 +541,11 @@ def _plan_with_stub(tmp_path, statuses, **extra):
     t0, _n = core.horizon(now, F.TZ, days_ahead=2)
     calls = []
 
-    def fake_solve(base_url, payload, timeout=180):
+    def fake_solve(base_url, payload, timeout=180, deadline=None):
         calls.append(payload)
         st = statuses[min(len(calls) - 1, len(statuses) - 1)]
+        if callable(st):    # a test's own answer: st(payload, deadline) -> result dict
+            return st(payload, deadline)
         if st is None:      # the add-on answers an infeasible model with HTTP 400
             return {"ok": False, "status": 400, "message": "naive-mpc-optim HTTP 400: infeasible", "seconds": 0.1}
         if st == "transport":   # no answer: connection refused or a timeout
@@ -1020,3 +1090,282 @@ def test_heat_topology_living_ceiling_absent_keeps_band():
     assert max(living["max_temperatures"]) == 22.5            # Saturday evening floor 19,5 + 3,0
     assert len(set(living["max_temperatures"])) > 1           # follows the floor, not one flat value
     assert info["living_ceiling_c"] is None
+
+
+# ---- the settled living start temperature -------------------------------------
+# env4 sits in the living unit's warm air stream: during a run and for a while
+# after it, it reads high (2026-10-18: 21,45 and 22,53 against a predicted 20,8).
+# The estimate chains the newest thermal plan's predicted living temperature
+# and never goes above raw env4.
+
+T14 = local(2026, 10, 18, 14, 0)
+
+
+def _chain_doc(t_liv, plan_ts=None, t0=T14, **kw):
+    """A thermal plan whose living column is t_liv, stamped 2 min before t0."""
+    return _thermal_doc(t0, len(t_liv), hp=[1000.0] * len(t_liv), t_liv=t_liv,
+                        plan_ts=plan_ts or t0 - timedelta(minutes=2), **kw)
+
+
+def _est(raw, heating, since, plan, now, settle=None, enabled=True):
+    return core.living_start_estimate(raw, heating, since, plan, now, settle, enabled)
+
+
+def test_living_start_settled_unit_uses_raw():
+    doc = _chain_doc([20.6, 20.8, 21.0, 21.2])
+    e = _est(21.5, False, 60.0, doc, local(2026, 10, 18, 14, 13))
+    assert e["start_c"] == 21.5 and e["raw_c"] == 21.5 and e["source"] == "raw" and e["settle_min"] == 45.0
+
+
+def test_living_start_running_takes_the_lower_of_chained_and_raw():
+    doc = _chain_doc([20.6, 20.8, 21.0, 21.2])
+    now = local(2026, 10, 18, 14, 15)                         # on step 1
+    e = _est(21.45, True, None, doc, now)
+    assert e["start_c"] == 20.8 and e["chained_c"] == 20.8 and e["raw_c"] == 21.45 and e["source"] == "chained"
+    e = _est(20.5, True, None, doc, now)                      # raw below the chain: raw wins
+    assert e["start_c"] == 20.5 and e["chained_c"] == 20.8 and e["source"] == "raw"
+
+
+def test_living_start_just_stopped_still_chains():
+    doc = _chain_doc([20.6, 20.8, 21.0, 21.2])
+    now = local(2026, 10, 18, 14, 15)
+    e = _est(22.53, False, 10.0, doc, now)
+    assert e["start_c"] == 20.8 and e["source"] == "chained"
+    e = _est(20.1, False, 10.0, doc, now)
+    assert e["start_c"] == 20.1 and e["source"] == "raw"
+
+
+def test_living_start_settle_window_default_and_helper():
+    doc = _chain_doc([20.6, 20.8, 21.0, 21.2])
+    now = local(2026, 10, 18, 14, 15)
+    assert _est(21.5, False, 44.0, doc, now)["source"] == "chained"         # default 45 min
+    assert _est(21.5, False, 46.0, doc, now)["source"] == "raw"
+    e = _est(21.5, False, 25.0, doc, now, settle=20.0)
+    assert e["source"] == "raw" and e["settle_min"] == 20.0
+    assert _est(21.5, False, 15.0, doc, now, settle=20.0)["source"] == "chained"
+
+
+def test_living_start_unknown_change_time_counts_as_recent():
+    # an HA restart resets last_changed: the unit looks recently changed, min() bounds it
+    doc = _chain_doc([20.6, 20.8, 21.0, 21.2])
+    e = _est(21.5, False, None, doc, local(2026, 10, 18, 14, 15))
+    assert e["start_c"] == 20.8 and e["source"] == "chained"
+
+
+def test_living_start_interpolates_between_steps():
+    doc = _chain_doc([20.0, 20.6, 21.0])
+    e = _est(22.0, True, None, doc, local(2026, 10, 18, 14, 5))           # a third into step 0
+    assert e["chained_c"] == 20.2 and e["start_c"] == 20.2
+    e = _est(22.0, True, None, doc, local(2026, 10, 18, 14, 22, 30))      # half way into step 1
+    assert e["chained_c"] == 20.8
+
+
+def test_living_start_before_t0_takes_the_first_row():
+    doc = _chain_doc([20.3, 20.6, 21.0])
+    e = _est(22.0, True, None, doc, local(2026, 10, 18, 13, 59))          # a re-run inside the same quarter
+    assert e["chained_c"] == 20.3 and e["source"] == "chained"
+
+
+def test_living_start_old_archive_falls_back_to_raw():
+    doc = _chain_doc([20.0] * 12)
+    e = _est(21.5, True, None, doc, local(2026, 10, 18, 14, 34))          # plan_ts 13:58, 36 min old
+    assert e["start_c"] == 21.5 and e["source"] == "fallback:stale"
+    assert _est(21.5, True, None, doc, local(2026, 10, 18, 14, 32))["source"] == "chained"
+
+
+def test_living_start_stripped_or_no_topology_falls_back_to_raw():
+    doc = _chain_doc([20.0] * 4)
+    doc["thermal"]["fallback"] = "stripped"
+    doc["thermal"]["sent"] = False
+    now = local(2026, 10, 18, 14, 13)
+    e = _est(21.5, True, None, doc, now)
+    assert e["start_c"] == 21.5 and e["source"].startswith("fallback:")
+    doc = _chain_doc([20.0] * 4)
+    doc.pop("thermal")
+    assert _est(21.5, True, None, doc, now)["source"] == "fallback:no topology"
+    assert _est(21.5, True, None, None, now)["source"] == "fallback:no plan"
+
+
+def test_living_start_missing_values_fall_back_to_raw():
+    now = local(2026, 10, 18, 14, 13)
+    doc = _chain_doc([20.0, None, 20.4])
+    e = _est(21.5, True, None, doc, now)
+    assert e["start_c"] == 21.5 and e["source"] == "fallback:missing value"
+    doc = _chain_doc([20.0] * 4)
+    doc["thermal"]["zones"] = {"upstairs": 1}
+    assert _est(21.5, True, None, doc, now)["source"] == "fallback:no living zone"
+    doc = _chain_doc([20.0] * 4)
+    assert _est(21.5, True, None, doc, local(2026, 10, 18, 15, 1))["source"] in ("fallback:horizon", "fallback:stale")
+    doc["rows"] = "garbage"
+    assert _est(21.5, True, None, doc, now)["source"].startswith("fallback:")
+    e = _est(None, True, None, _chain_doc([20.0] * 4), now)              # no raw: nothing to bound the chain
+    assert e["start_c"] is None and e["source"] == "fallback:no raw"
+
+
+def test_living_start_horizon_end_falls_back():
+    doc = _chain_doc([20.0, 20.1])                                       # rows to 14:30
+    assert _est(21.5, True, None, doc, local(2026, 10, 18, 14, 31))["source"] == "fallback:horizon"
+
+
+def test_living_start_reads_the_living_index_from_the_brief():
+    doc = _chain_doc([19.0] * 4)
+    for r in doc["rows"]:
+        r["predicted_temp_heater2"] = 20.4
+    doc["thermal"]["zones"] = {"living": 2, "upstairs": 1}
+    e = _est(21.5, True, None, doc, local(2026, 10, 18, 14, 13))
+    assert e["chained_c"] == 20.4
+
+
+def test_living_start_switch_off_is_raw():
+    doc = _chain_doc([20.0] * 4)
+    e = _est(21.5, True, None, doc, local(2026, 10, 18, 14, 13), enabled=False)
+    assert e["start_c"] == 21.5 and e["source"] == "fallback:off"
+
+
+def test_living_start_from_archive_chains_the_newest_plan(tmp_path):
+    _write(tmp_path, _chain_doc([19.0] * 8, plan_ts=local(2026, 10, 18, 13, 43), t0=local(2026, 10, 18, 13, 45)))
+    _write(tmp_path, _chain_doc([20.6, 20.8, 21.0, 21.2]))                # 13:58, the newest
+    e = core.living_start_from_archive(str(tmp_path), 21.45, True, None, local(2026, 10, 18, 14, 15), None, True)
+    assert e["start_c"] == 20.8 and e["source"] == "chained"
+    e = core.living_start_from_archive(str(tmp_path), 21.45, False, 50.0, local(2026, 10, 18, 14, 15), None, True)
+    assert e["start_c"] == 21.45 and e["source"] == "raw"
+
+
+def test_living_start_from_archive_never_raises(tmp_path):
+    bad = tmp_path / "20261018T135800.json.gz"
+    bad.write_bytes(b"not gzip")
+    e = core.living_start_from_archive(str(tmp_path), 21.45, True, None, local(2026, 10, 18, 14, 15), None, True)
+    assert e["start_c"] == 21.45 and e["source"].startswith("fallback:")
+    e = core.living_start_from_archive(str(tmp_path / "absent"), 21.45, True, None, local(2026, 10, 18, 14, 15),
+                                       "garbage", True)
+    assert e["start_c"] == 21.45 and e["source"].startswith("fallback:") and e["settle_min"] == 45.0
+
+
+def test_heat_topology_carries_the_living_start_estimate():
+    th = _th()
+    th["living"]["start"] = {"start_c": 19.0, "raw_c": 19.6, "chained_c": 19.0, "source": "chained", "settle_min": 45.0}
+    topo, info = core.heat_topology(th, local(2026, 10, 10, 10, 0), 96, AMS, 0.10)
+    assert topo["storage"][0]["start_temperature"] == 19.0
+    assert info["living_start"] == th["living"]["start"]
+    _, info = core.heat_topology(_th(), local(2026, 10, 10, 10, 0), 96, AMS, 0.10)
+    assert "living_start" not in info
+
+
+# ---- continuous heat pumps (2026-10-22) ----------------------------------------
+
+def test_heat_pumps_go_out_continuous_and_the_pellet_keeps_its_binaries():
+    """Report 2026-10-22-emhass-thermal-solve.md: min_power and the startup
+    penalty on the heat pumps make a 60-240 s MILP. By default both are 0 on
+    both heat pumps, whatever the startup knob says; the pellet is unchanged."""
+    topo, info = core.heat_topology(_th(pellet={"available": True, "cost_ct_kwh": 8.0}),
+                                    local(2026, 10, 10, 10, 0), 96, AMS, 0.10)
+    hp = {x["id"]: x for x in topo["sources"]}
+    for k in ("hp_living", "hp_multi"):
+        assert hp[k]["min_power"] == 0 and hp[k]["startup_penalty"] == 0.0
+        assert hp[k]["treat_as_semi_cont"] is False
+    assert hp["pellet"]["min_power"] == 5000 and hp["pellet"]["startup_penalty"] > 0.0
+    assert hp["pellet"]["max_startups"] == 2 and info["hp_binaries"] is False
+
+
+def test_hp_binaries_restores_min_power_and_the_startup_penalty():
+    topo, info = core.heat_topology(_th(hp_binaries=True), local(2026, 10, 10, 10, 0), 96, AMS, 0.10)
+    hp = {x["id"]: x for x in topo["sources"]}
+    assert hp["hp_living"]["min_power"] == 300 and hp["hp_multi"]["min_power"] == 400
+    assert hp["hp_living"]["startup_penalty"] == pytest.approx(core.startup_penalty(1.0, 1450.0, 0.10))
+    assert hp["hp_multi"]["startup_penalty"] == pytest.approx(core.startup_penalty(1.0, 2200.0, 0.10))
+    assert info["hp_binaries"] is True
+
+
+# ---- the solve deadline (2026-10-22) -------------------------------------------
+
+def _wall_at(monkeypatch, t):
+    import sys
+    monkeypatch.setattr(sys.modules[core.run_plan.__module__], "_wall", lambda: t.astimezone(timezone.utc))
+
+
+def test_solve_deadline_only_when_asked():
+    t0 = local(2026, 10, 22, 10, 15)
+    assert core.solve_deadline({}, t0) is None and core.solve_deadline({"deadline_aware": False}, t0) is None
+    assert core.solve_deadline({"deadline_aware": True}, t0) == (t0 - timedelta(seconds=core.POST_MARGIN_S)).astimezone(timezone.utc)
+
+
+@pytest.mark.parametrize("left_s, limit", [(90, 35), (61, 20), (40, core.LP_TIMEOUT_MIN_S), (-5, core.LP_TIMEOUT_MIN_S)])
+def test_lp_timeout_leaves_the_reserve_and_halves_for_the_rescue(monkeypatch, left_s, limit):
+    dl = local(2026, 10, 22, 10, 14, 50)
+    _wall_at(monkeypatch, dl - timedelta(seconds=left_s))
+    assert core.lp_timeout_s(dl) == limit
+
+
+def _deadline_plan(tmp_path, monkeypatch, statuses, wall_s=90, **extra):
+    """_plan_with_stub with deadline_aware and the wall clock wall_s before t0
+    (10:15 of the golden day), or a list of offsets, one per solve."""
+    import sys
+    t0 = datetime.fromisoformat("2026-09-07T10:15:00+02:00").astimezone(timezone.utc)
+    walls = list(wall_s) if isinstance(wall_s, (list, tuple)) else [wall_s]
+    seen = {"k": 0}
+
+    def wall():
+        k = min(seen["k"], len(walls) - 1)
+        return t0 - timedelta(seconds=walls[k])
+    monkeypatch.setattr(sys.modules[core.run_plan.__module__], "_wall", wall)
+
+    def step(st):
+        def answer(payload, deadline):
+            seen["k"] += 1
+            return st(payload, deadline)
+        return answer
+    from golden import fixtures as F
+    stub = F.StubSolver(t0.astimezone(ZoneInfo(F.TZ)), status="Optimal")
+
+    def wrap(st):
+        if callable(st):
+            return step(st)
+        return step(lambda p, d: stub("http://stub", p, 180) if st == "Optimal" else
+                    {"ok": False, "status": 400, "message": "naive-mpc-optim HTTP 400: infeasible", "seconds": 0.1})
+    return _plan_with_stub(tmp_path, [wrap(st) for st in statuses], deadline_aware=True, **extra)
+
+
+def test_deadline_thermal_solve_carries_a_solver_limit_and_the_battery_solve_none(tmp_path, monkeypatch):
+    res, calls, doc = _deadline_plan(tmp_path, monkeypatch, ["infeasible", "infeasible", "Optimal"],
+                                     thermal=_th_sept(), ac_days_by_zone={}, ac_now_w_by_zone={})
+    assert len(calls) == 3
+    assert calls[0]["lp_solver_timeout"] == 30 and calls[1]["lp_solver_timeout"] == 30      # (90 - 10 - 20) // 2
+    assert "heat_topology" not in calls[2] and "lp_solver_timeout" not in calls[2]
+    assert res["thermal"]["lp_timeout_s"] == 30 and res["thermal"]["fallback"] == "stripped"
+    assert "timed_out" not in res["thermal"] and res["ok"] is True and "_timed_out" not in res
+
+
+def test_deadline_timed_out_thermal_solve_goes_straight_to_the_battery_solve(tmp_path, monkeypatch):
+    def slow(payload, deadline):          # the add-on ran its limit twice (the rescue) and answered 400
+        return {"ok": False, "status": 400, "message": "naive-mpc-optim HTTP 400: user_limit",
+                "seconds": 2.0 * payload["lp_solver_timeout"] + 0.6}
+    res, calls, doc = _deadline_plan(tmp_path, monkeypatch, [slow, "Optimal"], wall_s=[90, 25],
+                                     thermal=_th_sept(), ac_days_by_zone={}, ac_now_w_by_zone={})
+    assert len(calls) == 2 and "heat_topology" in calls[0] and "heat_topology" not in calls[1]
+    assert res["thermal"]["timed_out"] is True and res["thermal"]["fallback"] == "stripped"
+    assert res["ok"] is True and res["optim_status"] == "Optimal" and doc["thermal"]["timed_out"] is True
+
+
+def test_deadline_passed_sends_nothing_more_and_ends_the_quarter(tmp_path, monkeypatch):
+    res, calls, doc = _deadline_plan(tmp_path, monkeypatch, ["infeasible", "Optimal"], wall_s=[90, 5],
+                                     thermal=_th_sept(), ac_days_by_zone={}, ac_now_w_by_zone={})
+    assert len(calls) == 1 and res["ok"] is False and doc is None
+    assert res["message"].startswith("deadline: ") and res["thermal"]["fallback"] == "relaxed"
+    assert "_solve_status" not in res
+
+
+def test_without_deadline_no_solver_limit_goes_out(tmp_path):
+    res, calls, doc = _plan_with_stub(tmp_path, ["Optimal"], thermal=_th_sept(), ac_days_by_zone={}, ac_now_w_by_zone={})
+    assert "lp_solver_timeout" not in calls[0] and "lp_timeout_s" not in res["thermal"]
+
+
+def test_addon_solve_skips_the_retry_that_would_leave_after_the_deadline(monkeypatch):
+    import emhasscore.addon as addon
+    posts, sleeps = [], []
+    monkeypatch.setattr(addon, "emhass_post", lambda *a, **k: posts.append(a) or (400, "infeasible"))
+    monkeypatch.setattr(addon._time, "sleep", lambda s: sleeps.append(s))
+    now = datetime.now(timezone.utc)
+    res = addon.solve("http://stub", {}, 5, deadline=now + timedelta(seconds=addon.RETRY_SLEEP_S - 5))
+    assert len(posts) == 1 and sleeps == [] and res["status"] == 400 and "no retry before the deadline" in res["message"]
+    res = addon.solve("http://stub", {}, 5, deadline=now + timedelta(seconds=addon.RETRY_SLEEP_S + 60))
+    assert len(posts) == 3 and sleeps == [addon.RETRY_SLEEP_S] and res["ok"] is False

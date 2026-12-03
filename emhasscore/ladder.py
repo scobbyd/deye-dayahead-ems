@@ -578,7 +578,7 @@ def _reprice(ex: dict, day: date, tz: str, np_rows, tf: dict | None) -> dict:
 
 def _run_actual(archive_dir: str, day: date, tz: str, act: dict, capacity_kwh: float, lam: float,
                 soc0: float | None = None, np_rows=None, reprice: dict | None = None,
-                soc_anchor: tuple | None = None, measured: bool = False) -> dict:
+                soc_anchor: tuple | None = None, measured: bool = False, levers: str | None = None) -> dict:
     """What the controller actually did: the plans in force through the day,
     settled step by step through the virtual pack (the A/B tester's executed
     lane). NOT the plan of record replayed over the whole day: that lane sells
@@ -592,13 +592,17 @@ def _run_actual(archive_dir: str, day: date, tz: str, act: dict, capacity_kwh: f
     against) and `soc_anchor` the live switch step or the real midnight,
     exactly as the display slice does. Without them the first live day was
     settled through the virtual pack (start 24 %, end 10 %, minus 5,51 EUR)
-    where the real pack ran 85 % to 15 %."""
+    where the real pack ran 85 % to 15 %.
+
+    `levers` is the writer's lever set on the day (None = amps): the lane
+    settles through the record the writer wrote (DayActuals.levers)."""
     t0 = _midnight(day, tz)
     lanes = {}
     if measured and act.get("soc_pct") is not None:
         lanes = {"batt_w": act["batt_dc_w"], "grid_w": act["grid_w"], "soc_pct": act["soc_pct"]}
     rec = DayActuals(pv_w=act["pv_w"], load_w=act.get("load_w"), curtailed=act.get("curtailed"),
-                     pv_peak_w=act.get("pv_peak_w"), micro_w=act.get("micro_w"), soc_anchor=soc_anchor, **lanes)
+                     pv_peak_w=act.get("pv_peak_w"), micro_w=act.get("micro_w"), soc_anchor=soc_anchor,
+                     levers=levers, **lanes)
     ex = virtual_day(archive_dir, day, tz, t0 + timedelta(days=1), rec, capacity_kwh, soc_start_pct=soc0)
     if ex is None:
         return {"status": "no_chain", "solves": 0}
@@ -707,7 +711,9 @@ def ladder_day(archive_dir: str, base_url: str, day_iso: str, tz: str, np_rows, 
                rungs=RUNGS, capacity_kwh: float = CAPACITY_KWH, lambda_frac: float = 0.9,
                timeout: int = 180, old: dict | None = None, reprice: dict | None = None) -> dict:
     """One day of the ladder. `inputs` = {"day": the day's actuals, "win1":
-    window actuals to the plan's end or None, "win2": to the end of D+2 or None};
+    window actuals to the plan's end or None, "win2": to the end of D+2 or None,
+    and the actual rung's marks "anchor", "measured" and "levers" (the writer's
+    lever set on the day, None or missing = amps)};
     `prev` is the previous day's row (the chain), `old` this day's existing row
     (rungs already ok are kept, not re-solved)."""
     day = date.fromisoformat(day_iso)
@@ -751,7 +757,8 @@ def ladder_day(archive_dir: str, base_url: str, day_iso: str, tz: str, np_rows, 
             p_end = _chain(prev, "actual")
             res = _run_actual(archive_dir, day, tz, act, capacity_kwh, lam, soc0=p_end,
                               np_rows=np_rows, reprice=reprice,
-                              soc_anchor=(inputs or {}).get("anchor"), measured=bool((inputs or {}).get("measured")))
+                              soc_anchor=(inputs or {}).get("anchor"), measured=bool((inputs or {}).get("measured")),
+                              levers=(inputs or {}).get("levers"))
             if p_end is None:
                 flags.append("actual_reset")
             if res.get("soc_start_pct") is not None:

@@ -38,6 +38,20 @@ REFRESH_PERIOD_MIN = 15      # the plan refresh: :13/:28/:43/:58 (emhass_automat
 REFRESH_OFFSET_MIN = 13
 REFRESH_GUARD_MIN = 2        # an ad-hoc solve stays this many minutes clear of a refresh, either side
 
+# THE SOLVE DEADLINE (2026-10-22, report 2026-10-22-emhass-thermal-solve.md). The
+# add-on anchors the horizon at ceil(now) when the request arrives, so a solve
+# sent after t0 comes back one quarter late and is rejected as misaligned: the
+# live 30 s retry and the relaxed and stripped solves after a 60-120 s thermal
+# solve all landed after :15 and the quarter ended without a plan. With a
+# deadline (inp["deadline_aware"], the live refresh) no POST leaves later than
+# POST_MARGIN_S before t0, a thermal solve carries a solver limit that leaves
+# STRIP_RESERVE_S for the battery-only solve, and a thermal solve that ran into
+# that limit goes straight to the battery-only solve (the relaxed one is the
+# same hard model again).
+POST_MARGIN_S = 10           # a POST leaves at least this long before t0
+STRIP_RESERVE_S = 20         # kept after a thermal solve for the battery-only solve
+LP_TIMEOUT_MIN_S = 10        # the shortest solver limit a thermal solve goes out with
+
 
 def refresh_wait_s(minute: int) -> int:
     """Seconds an ad-hoc solve (the A/B) waits so it does not start inside a
@@ -48,6 +62,46 @@ def refresh_wait_s(minute: int) -> int:
     k = (int(minute) - (REFRESH_OFFSET_MIN - REFRESH_GUARD_MIN)) % REFRESH_PERIOD_MIN
     width = 2 * REFRESH_GUARD_MIN + 1
     return 60 * (width - k) if k < width else 0
+
+
+def _wall() -> datetime:
+    """The wall clock, UTC (the tests replace it)."""
+    return datetime.now(timezone.utc)
+
+
+def solve_deadline(inp: dict, t0: datetime) -> datetime | None:
+    """The latest instant (UTC) a POST may leave for the horizon at t0, or None
+    when the caller plans without one (inp["deadline_aware"] absent or off:
+    the replays, the backtests, the A/B)."""
+    if not inp.get("deadline_aware"):
+        return None
+    return t0.astimezone(timezone.utc) - timedelta(seconds=POST_MARGIN_S)
+
+
+def lp_timeout_s(deadline: datetime) -> int:
+    """The solver limit for a thermal solve sent now: half of the time to the
+    deadline less STRIP_RESERVE_S, at least LP_TIMEOUT_MIN_S. Half, because the
+    add-on solves a user_limit result once more with the same limit (its
+    relaxed rescue keeps the binaries), so a limit of T costs up to 2T."""
+    left = (deadline - _wall()).total_seconds() - STRIP_RESERVE_S
+    return max(LP_TIMEOUT_MIN_S, int(left // 2))
+
+
+def _post(inp: dict, payload: dict, deadline: datetime | None) -> dict:
+    """One solve through addon.solve. With a deadline: none leaves after it
+    (status "deadline", nothing sent), a payload with the topology goes out
+    with lp_solver_timeout set now (lp_timeout_s), one without loses the key."""
+    if deadline is None:
+        return solve(inp["base_url"], payload, inp.get("timeout", 180))
+    if _wall() >= deadline:
+        return {"ok": False, "status": "deadline", "seconds": 0.0,
+                "message": f"deadline: a solve sent after {deadline.isoformat(timespec='seconds')} "
+                           "misaligns the horizon; not sent"}
+    if "heat_topology" in payload:
+        payload["lp_solver_timeout"] = lp_timeout_s(deadline)
+    else:
+        payload.pop("lp_solver_timeout", None)
+    return solve(inp["base_url"], payload, inp.get("timeout", 180), deadline=deadline)
 
 
 def load_exact_key(t: datetime) -> str:
@@ -185,17 +239,20 @@ def _plan_payload(inp: dict, t0: datetime, n: int, now: datetime, tz: str, soc: 
 
 
 def _solve_with_cut(inp: dict, t0: datetime, n: int, now: datetime, tz: str, kn: dict,
-                    s: dict, payload: dict, out: dict) -> dict | None:
+                    s: dict, payload: dict, out: dict, deadline: datetime | None = None) -> dict | None:
     """Solve, verify the horizon, decide and apply the Growatt cut (a second
     solve), bring the rows back to gross. seconds and the aux_cut_* keys land
     on out. Returns rows, payload (the one actually solved), aux, micro_cut and
     last_run, or None when the solve failed or misaligned; out then carries
-    the message.
+    the message. deadline: see _post.
     """
     micro_w, split = s["micro_w"], s["split"]
-    res = solve(inp["base_url"], payload, inp.get("timeout", 180))
+    res = _post(inp, payload, deadline)
     out["seconds"] = res.get("seconds", 0.0)
-    out["_solve_status"] = res.get("status")     # the HTTP status of a failed POST (400: infeasible, 0: no answer)
+    out["_solve_status"] = res.get("status")     # the HTTP status of a failed POST (400: infeasible, 0: no answer), or "deadline"
+    # a thermal solve that used its whole solver limit: the relaxed solve would be the same hard model
+    out["_timed_out"] = ("lp_solver_timeout" in payload
+                         and float(res.get("seconds") or 0.0) >= float(payload["lp_solver_timeout"]))
     if not res["ok"]:
         out["message"] = res["message"]
         return None
@@ -231,7 +288,7 @@ def _solve_with_cut(inp: dict, t0: datetime, n: int, now: datetime, tz: str, kn:
     micro_cut = [False] * n
     if aux["active"] and split and today_idx:
         payload2 = cut_payload(payload, s["load_w"], micro_w, today_set, s["in_load"])
-        res2 = solve(inp["base_url"], payload2, inp.get("timeout", 180))
+        res2 = _post(inp, payload2, deadline)
         out["seconds"] = round(out["seconds"] + res2.get("seconds", 0.0), 1)
         rows2 = res2.get("rows") or []
         if (res2["ok"] and len(rows2) == n and _parse_ts(rows2[0]["timestamp"]) == t0
@@ -350,7 +407,8 @@ def run_plan(inp: dict) -> dict:
     circuit history and live W per zone, living / upstairs; subtracted from
     the load only for the zones the topology sends), rebalance (the settled clock's state,
     rebalance.py; when the key is present, even as None, the plan-chain scan is
-    not used), max_pv_gaps, timeout.
+    not used), max_pv_gaps, timeout, deadline_aware (True: no solve leaves
+    later than POST_MARGIN_S before t0, see solve_deadline).
     Result keys: ok, message, t0, n, seconds, n_predicted_steps, prices_predicted,
     pv_gap_steps, pv_p10_mix, pv_p50_kwh, pv_mixed_kwh, load_source,
     load_ref_days, load_exact_steps (only with load_exact_w), pv_split, pv_ese_gap_steps, pv_micro_kwh, days_since_full,
@@ -394,7 +452,10 @@ def run_plan(inp: dict) -> dict:
         return out
     soc = min(max(float(inp["soc_pct"]) / 100.0, SOC_MIN), SOC_MAX)
     payload = _plan_payload(inp, t0, n, now, tz, soc, kn, s, buy, sell, out)
-    sol = _solve_with_cut(inp, t0, n, now, tz, kn, s, payload, out)
+    deadline = solve_deadline(inp, t0)
+    sol = _solve_with_cut(inp, t0, n, now, tz, kn, s, payload, out, deadline)
+    if tinfo.get("sent") and "lp_solver_timeout" in payload:
+        out["thermal"]["lp_timeout_s"] = payload["lp_solver_timeout"]
     if tinfo.get("sent"):
         # A floor the sources cannot hold must not cost the battery its plan.
         # On an infeasible solve (a non-Optimal status, or HTTP 400, which is
@@ -402,14 +463,18 @@ def run_plan(inp: dict) -> dict:
         # error the add-on answers with (a 500 is an exception inside EMHASS
         # on a model it accepted): release the first steps' bounds, then drop
         # the topology. A transport failure (no answer, a timeout: status 0
-        # or None) or a misaligned horizon ends the quarter: two more solves
-        # would not fit the 15-minute refresh. The executor runs legacy for
-        # the stale window.
+        # or None), a misaligned horizon or the deadline ends the quarter: two
+        # more solves would not fit the 15-minute refresh. A thermal solve
+        # that ran into its solver limit skips the relaxed solve. The executor
+        # runs legacy for the stale window.
         for label, fn in (("relaxed", relax_topology), ("stripped", strip_topology)):
             if sol is not None and str(sol["rows"][0].get("optim_status", "")) == "Optimal":
                 break
-            if sol is None and out.get("_solve_status") in (0, None):
+            if sol is None and out.get("_solve_status") in (0, None, "deadline"):
                 break
+            if label == "relaxed" and out.get("_timed_out"):
+                out["thermal"]["timed_out"] = True
+                continue
             payload = fn(payload)
             out["thermal"]["fallback"] = label
             if label == "stripped":
@@ -417,11 +482,12 @@ def run_plan(inp: dict) -> dict:
                 s = _plan_series(inp, t0, n, tz, kn, out)
                 if s["load_w"]:
                     payload["load_power_forecast"] = [round(l - m, 1) for l, m in zip(s["load_w"], s["micro_w"])]
-            sol = _solve_with_cut(inp, t0, n, now, tz, kn, s, payload, out)
+            sol = _solve_with_cut(inp, t0, n, now, tz, kn, s, payload, out, deadline)
         if out["thermal"]["fallback"] == "stripped":
             out["thermal"]["sent"] = False
     out.pop("_topo", None)
     out.pop("_solve_status", None)
+    out.pop("_timed_out", None)
     if sol is None:
         return out
     rows = sol["rows"]

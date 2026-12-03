@@ -16,6 +16,13 @@ input_boolean:
   emhass_ml_enabled:
     name: EMHASS ML forecaster enabled
     icon: mdi:brain
+  # On: the plan refresh sends no solve later than 10 s before the horizon
+  # start, gives a heat-topology solve a solver limit that leaves time for the
+  # battery-only solve, and skips the relaxed solve after a timed-out one
+  # (core.solve_deadline, report an internal design note).
+  emhass_deadline_aware:
+    name: EMHASS solve deadline
+    icon: mdi:timer-sand
   # Salderen (netting) is still in force until it ends, by law, on
   # 1 Jan 2027: Wet beeindiging salderingsregeling, Stb. 2025 nr. 17, a hard
   # stop with no phase-out. While it is ON the planner carries NO energy tax,

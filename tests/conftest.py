@@ -48,18 +48,41 @@ NEEDS_SITE_DATA = {
     "test_run_plan_without_thermal_key_adds_no_thermal_keys",
     "test_run_plan_without_thermal_key_ignores_the_ac_histories",
     "test_stripped_fallback_restores_the_ac_circuits_to_the_load_forecast",
+    "test_deadline_thermal_solve_carries_a_solver_limit_and_the_battery_solve_none",
+    "test_deadline_timed_out_thermal_solve_goes_straight_to_the_battery_solve",
+    "test_deadline_passed_sends_nothing_more_and_ends_the_quarter",
+    "test_without_deadline_no_solver_limit_goes_out",
+    "test_virtual_day_settles_with_the_days_lever_set",
+    "test_a_tou_virtual_day_differs_from_the_amps_day_only_by_the_amp_rounding",
+    "test_the_ladders_actual_rung_settles_with_the_days_lever_set",
+    "test_the_ladder_hands_the_inputs_lever_set_to_the_actual_rung",
+    "test_the_ab_executed_lane_and_the_variant_settle_with_the_days_lever_set",
 }
 NEEDS_SITE_TOOL = {
     "test_writer_entity_map_agrees_with_the_go_live_harness",
     "test_writer_review_flags_an_off_tick_that_left_a_diff_standing",
     "test_walk_tracking_prices_the_gap_between_the_standing_register_and_the_plan",
     "test_walk_tracking_reports_the_signed_value_at_the_step_price",
+    "test_tou_entity_map_agrees_with_the_go_live_harness",
+    "test_walk_tracks_a_tou_sale_through_program_6_power",
+    "test_walk_under_the_tou_levers_keeps_a_small_sale_off_through_the_power_floor",
+    "test_walk_under_the_tou_levers_writes_program_6_power_and_never_the_clamp",
+}
+
+# Matched on the full test id: the reference site's battery deep-test package
+# (not shipped) is one parameter of the YAML sweeps, the writer package the other.
+NEEDS_SITE_PACKAGE = {
+    "test_every_yaml_program_power_12000_write_comes_after_the_sale_is_closed[parts1]",
+    "test_every_yaml_discharge_write_under_240_runs_only_with_the_flag_off[parts1]",
+    "test_the_deep_test_cell_guard_sets_the_tou_hold_under_the_flag",
 }
 
 
 def pytest_collection_modifyitems(config, items):
     for item in items:
-        if item.originalname in NEEDS_SITE_TOOL:
+        if item.name in NEEDS_SITE_PACKAGE:
+            item.add_marker(pytest.mark.skip(reason="uses a package of the reference site (not shipped)"))
+        elif item.originalname in NEEDS_SITE_TOOL:
             item.add_marker(pytest.mark.skip(reason="uses an internal go-live tool of the reference site (not shipped)"))
         elif item.originalname in NEEDS_SITE_DATA and not HAVE_SITE_DATA:
             item.add_marker(pytest.mark.skip(reason="golden data absent (real household data, not shipped)"))

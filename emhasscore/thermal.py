@@ -49,6 +49,15 @@ FOLLOWER_STALE_MIN = 180.0     # used by thermal_step_in_force; the follower dro
 CONTINUITY_REASONS = ("living start temperature unavailable", "upstairs start temperature unavailable",
                       "no forecast", "forecast short")
 BOUND_MARGIN_K = 0.5           # slack around the reachable envelope (rounding, the min_power gap)
+# CONTINUOUS HEAT PUMPS (2026-10-22, report 2026-10-22-emhass-thermal-solve.md): a
+# heat pump with min_power or a startup_penalty costs the add-on an on/off and a
+# start binary per step, about 1.000 at 260 steps, and the MILP at gap 0,001 ran
+# 60-240 s. Sent with both at 0 the sources are continuous: median 2,2 s, max 5,1 s
+# over 26 archived payloads, battery step 0 unchanged, heat within 1 %. The
+# executor rounds to the unit's bands and owns the minimum on and off times.
+# th["hp_binaries"] True sends thermal.json's min_power_w and the startup knob
+# as before (the A/B, an offline replay). The pellet keeps its binaries.
+HP_BINARIES = False
 COP_MIN, COP_MAX = 1.0, 8.0    # the add-on clips the Carnot COP to this range
 ON_W = 50.0                    # used by source_word; a source under this is off (the Daikin idles at 20-40 W)
 
@@ -79,7 +88,24 @@ def _slot_of(t_local: datetime, slots: dict) -> str:
         return "evening"
     if t >= _hhmm(slots.get("day", "99:99")):
         return "day"
+    # late_morning is optional: it applies only after the morning start
+    late = slots.get("late_morning")
+    if late and _hhmm(late) > _hhmm(slots["morning"]) and t >= _hhmm(late):
+        return "late_morning"
     return "morning"
+
+
+_DAY_ABBR = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _day_type(tl: datetime, sched: dict) -> str:
+    """weekday or weekend for a local datetime. sched["workdays"] (the
+    workday sensor's list, e.g. ["mon", "tue", "wed", "thu"]: the site's week has
+    no Friday) is the truth the legacy schedule uses; without it, Mon-Fri."""
+    workdays = sched.get("workdays")
+    if workdays:
+        return "weekday" if _DAY_ABBR[tl.weekday()] in {str(d).lower()[:3] for d in workdays} else "weekend"
+    return "weekend" if tl.weekday() >= 5 else "weekday"
 
 
 def floor_schedule(t0: datetime, n: int, tz: str, sched: dict) -> list[float]:
@@ -98,8 +124,7 @@ def floor_schedule(t0: datetime, n: int, tz: str, sched: dict) -> list[float]:
         if slot == "night":
             out.append(float(sched.get("night_floor_c", 10.0)))
             continue
-        day_type = "weekend" if tl.weekday() >= 5 else "weekday"
-        base = float(sched["targets"][day_type][slot])
+        base = float(sched["targets"][_day_type(tl, sched)][slot])
         if sched.get("away"):
             base += float(sched.get("away_offset_k", -3.0))
         out.append(round(base, 1))
@@ -272,6 +297,15 @@ def _hp_kw(src: dict, outdoor: list[float]) -> list[float]:
     return out
 
 
+def _finite_positive(v) -> float | None:
+    """A float > 0 or None (None, non-numeric, NaN, inf and <= 0 all give None)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) and f > 0 else None
+
+
 def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> tuple[dict | None, dict]:
     """The heat_topology block and its info, or (None, info) when it is not
     sent: disabled, an input error (th["error"], reason "error: ..."), the
@@ -281,7 +315,11 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
     the plan. info carries sent, reason, sources {id: k}, zones {id: k of its
     first flow}, outdoor_c (the list the payload gets), upstairs (the zone
     was sent), clamped {zone: [ceiling steps lifted, floor steps lowered] or
-    "skipped"}."""
+    "skipped"}, def_current_state (one bool per source in flow order: the unit
+    runs now, so the add-on charges no start at step 0; th["running"] = {id:
+    bool}, a missing id is off; a continuous heat pump has no start to charge,
+    so its entry only matters with hp_binaries), hp_binaries (the heat pumps
+    went out with min_power and the startup penalty, HP_BINARIES)."""
     if th and th.get("error"):
         return _not_sent(f"error: {th['error']}")
     if not th or not th.get("enabled"):
@@ -303,6 +341,13 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
     pen = th.get("startup_ct") or {}
     zl, zu = c["zones"]["living"], c["zones"]["upstairs"]
     sl, sm, sp = c["sources"]["hp_living"], c["sources"]["hp_multi"], c["sources"]["pellet"]
+    binaries = bool(th.get("hp_binaries", HP_BINARIES))
+
+    def hp_min(src):
+        return int(round(float(src["min_power_w"]))) if binaries else 0
+
+    def hp_penalty(cap_w):
+        return startup_penalty(float(pen.get("hp", 0.0)), cap_w, mean_buy) if binaries else 0.0
 
     floor_l = floor_schedule(t0, n, tz, living["sched"])
     ceil_c = living.get("ceiling_c")
@@ -319,12 +364,20 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
                 "start_temperature": float(living["start_c"]),
                 "min_temperatures": floor_l, "max_temperatures": max_l,
                 "comfort_sense": "heat"}]
+    # Solar gain through the living's glazing: the add-on applies
+    # window_area x shgc x GHI (horizontal, its own weather frame, no
+    # orientation), so the knob is a horizontal-equivalent gain area with the
+    # g-value folded in and shgc sent as 1. Absent or 0 keeps the zone as before.
+    solar = _finite_positive(living.get("solar_gain_m2"))
+    if solar is not None:
+        storage[0]["window_area"] = solar
+        storage[0]["shgc"] = 1.0
     sources = [{"id": "hp_living", "type": "heatpump", "electric": True,
                 "nominal_power": int(round(float(caps.get("hp_living_w", 1450.0)))),
-                "min_power": int(round(float(sl["min_power_w"]))), "treat_as_semi_cont": False,
+                "min_power": hp_min(sl), "treat_as_semi_cont": False,
                 "supply_temperature": float(sl["supply_temperature_c"]),
                 "carnot_efficiency": float(sl["carnot_efficiency"]),
-                "startup_penalty": startup_penalty(float(pen.get("hp", 0.0)), float(caps.get("hp_living_w", 1450.0)), mean_buy)}]
+                "startup_penalty": hp_penalty(float(caps.get("hp_living_w", 1450.0)))}]
     flows = [{"from": "hp_living", "to": "living"}]
     if up_on:
         floor_u, night = upstairs_schedule(t0, n, tz, up["sched"])
@@ -337,10 +390,10 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
                         "comfort_sense": "heat"})
         sources.append({"id": "hp_multi", "type": "heatpump", "electric": True,
                         "nominal_power": int(round(float(caps.get("hp_multi_w", 2200.0)))),
-                        "min_power": int(round(float(sm["min_power_w"]))), "treat_as_semi_cont": False,
+                        "min_power": hp_min(sm), "treat_as_semi_cont": False,
                         "supply_temperature": float(sm["supply_temperature_c"]),
                         "carnot_efficiency": float(sm["carnot_efficiency"]),
-                        "startup_penalty": startup_penalty(float(pen.get("hp", 0.0)), float(caps.get("hp_multi_w", 2200.0)), mean_buy)})
+                        "startup_penalty": hp_penalty(float(caps.get("hp_multi_w", 2200.0)))})
         flows.append({"from": "hp_multi", "to": "upstairs"})
     topo = {"extend_deferrable_loads": False, "sources": sources, "storage": storage, "consumers": [], "flows": flows}
     pellet = th.get("pellet") or {}
@@ -354,6 +407,8 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
                         "max_startups": int(sp["max_starts_per_day"]) * days})  # sent as specified; the executor enforces the pellet cycle cap
         flows.append({"from": "pellet", "to": "living"})
         topo["cost_tracks"] = {"pellet": [round(float(pellet.get("cost_ct_kwh", 8.0)) / 100.0, 4)] * n}
+    running = th.get("running") or {}
+    current = [bool(running.get(x["id"], False)) for x in sources]
     by_id = {x["id"]: x for x in sources}
     clamped = {}
     for z in storage:
@@ -375,8 +430,10 @@ def heat_topology(th: dict, t0: datetime, n: int, tz: str, mean_buy: float) -> t
     for k, f in enumerate(flows):
         zone_idx.setdefault(f["to"], k)
     info = {"sent": True, "reason": "ok", "sources": src_idx, "zones": zone_idx, "outdoor_c": outdoor,
-            "held_steps": held, "band_k": band, "living_ceiling_c": ceil_c, "pellet": bool(pellet.get("available")), "upstairs": up_on,
-            "clamped": clamped}
+            "held_steps": held, "band_k": band, "living_ceiling_c": ceil_c, "living_solar_gain_m2": solar, "pellet": bool(pellet.get("available")), "upstairs": up_on,
+            "clamped": clamped, "def_current_state": current, "hp_binaries": binaries}
+    if isinstance(living.get("start"), dict):
+        info["living_start"] = dict(living["start"])       # the estimate behind start_c (living_start_estimate)
     return topo, info
 
 
@@ -384,10 +441,15 @@ RELAX_STEPS = 8
 
 
 def apply_thermal(payload: dict, topo: dict | None, info: dict) -> dict:
-    """The topology and the outdoor forecast onto the solve payload when sent."""
+    """The topology, the outdoor forecast and the sources' running state
+    (def_current_state, a runtime list the add-on reads per deferrable load:
+    a running source pays no start at step 0, so a re-solve continues a block
+    instead of shuffling it; 2026-10-17 cycling) onto the solve payload when sent."""
     if topo and info.get("sent"):
         payload["heat_topology"] = topo
         payload["outdoor_temperature_forecast"] = list(info["outdoor_c"])
+        if info.get("def_current_state") is not None:
+            payload["def_current_state"] = [bool(x) for x in info["def_current_state"]]
     return payload
 
 
@@ -412,7 +474,138 @@ def strip_topology(payload: dict) -> dict:
     out = dict(payload)
     out.pop("heat_topology", None)
     out.pop("outdoor_temperature_forecast", None)
+    out.pop("def_current_state", None)
     return out
+
+
+# ---- the settled living start temperature -----------------------------------
+# env4 (the living zone sensor) sits in the living unit's warm air stream. After
+# 15 min of heating at ~900 W it reads 1-1,5 K above the slow room, and after a
+# stop the air layer relaxes ~1 K in 15-30 min (measured 2026-10-18: the 13:58
+# solve predicted 20,8 at 14:13, env4 read 21,45 at 14:13 and 22,53 at 14:28).
+# A raw start then ends each planned block after one quarter and the next
+# relaxed reading starts a new one: 5 starts of 15-30 min between 10:30 and
+# 16:30. The air stream biases env4 UP only, so while the unit heats and for
+# SETTLE minutes after, the start is the lower of raw env4 and the living
+# temperature the newest thermal plan predicted for now. Chaining is
+# consistent: that plan's own start was also the estimate. A settled unit
+# re-anchors on raw env4. The pellet stove is out of scope: a pellet session
+# with the unit off keeps raw env4 once the unit has settled.
+
+LIVING_SETTLE_MIN = 45.0       # the unit out of heat this long: raw env4 again (input_number.heating_living_settle_min)
+CHAIN_MAX_AGE_MIN = 35.0       # a chained plan older than this is stale (two missed quarters)
+
+
+def _settle(settle_min) -> float:
+    try:
+        v = float(settle_min)
+    except (TypeError, ValueError):
+        return LIVING_SETTLE_MIN
+    return max(0.0, v) if math.isfinite(v) else LIVING_SETTLE_MIN
+
+
+def _chained_living(plan: dict | None, now: datetime) -> tuple[float | None, str]:
+    """(the plan's predicted living temperature at `now`, "") or (None, why).
+    Row i is the temperature at the START of step i, so `now` interpolates
+    between rows i and i + 1; before t0 (a re-run in the same quarter) it is
+    row 0, the plan's own start; the last row holds."""
+    if not isinstance(plan, dict):
+        return None, "no plan"
+    th = plan.get("thermal")
+    if not isinstance(th, dict):
+        return None, "no topology"
+    if th.get("fallback") == "stripped":
+        return None, "stripped"
+    if not th.get("sent"):
+        return None, "no topology"
+    zones = th.get("zones")
+    k = zones.get("living") if isinstance(zones, dict) else None
+    if k is None:
+        return None, "no living zone"
+    rows = plan.get("rows")
+    if not isinstance(rows, list) or not rows:
+        return None, "no rows"
+    try:
+        now_utc = now.astimezone(timezone.utc)
+        plan_ts = _parse_ts(plan["plan_ts"]).astimezone(timezone.utc)
+        t0 = _parse_ts(plan["t0"]).astimezone(timezone.utc)
+        n = min(int(plan.get("n") or len(rows)), len(rows))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None, "malformed plan"
+    if now_utc - plan_ts > timedelta(minutes=CHAIN_MAX_AGE_MIN):
+        return None, "stale"
+    pos = max(0.0, (now_utc - t0).total_seconds() / (STEP_MIN * 60.0))
+    i = int(pos)
+    if i >= n:
+        return None, "horizon"
+    frac = pos - i
+    a = _col(rows[i] if isinstance(rows[i], dict) else None, "predicted_temp_heater", k)
+    b = a
+    if frac > 0.0 and i + 1 < n:
+        b = _col(rows[i + 1] if isinstance(rows[i + 1], dict) else None, "predicted_temp_heater", k)
+    if a is None or b is None or not math.isfinite(a) or not math.isfinite(b):
+        return None, "missing value"
+    return round(a + (b - a) * frac, 2), ""
+
+
+def living_start_estimate(raw_c, heating: bool, since_change_min, plan: dict | None, now: datetime,
+                          settle_min=None, enabled: bool = True) -> dict:
+    """The living start temperature for the solve: {start_c, raw_c, chained_c,
+    source, settle_min}. source is "raw" (settled, or raw at or below the
+    chain), "chained" or "fallback:<why>" (raw env4: switched off, no raw, no
+    usable plan). heating: the living unit is in heat mode now.
+    since_change_min: minutes since the unit's state last changed, read only
+    when it is not heating; None counts as recent. An HA restart resets
+    last_changed, so the unit looks recently changed for settle_min minutes:
+    acceptable, because min(chained, raw) never lifts the start above raw.
+    plan: the newest organic archived plan (plan_ts, t0, n, rows, thermal)."""
+    settle = _settle(settle_min)
+    raw = _finite_or_none(raw_c)
+    out = {"start_c": raw, "raw_c": raw, "chained_c": None, "source": "raw", "settle_min": settle}
+    if not enabled:
+        out["source"] = "fallback:off"
+        return out
+    if raw is None:
+        out["source"] = "fallback:no raw"
+        return out
+    since = _finite_or_none(since_change_min)
+    if not heating and since is not None and since >= settle:
+        return out                                         # settled: re-anchor on raw env4
+    chained, why = _chained_living(plan, now)
+    if chained is None:
+        out["source"] = f"fallback:{why}"
+        return out
+    out["chained_c"] = chained
+    if chained < raw:
+        out["start_c"], out["source"] = chained, "chained"
+    return out
+
+
+def _finite_or_none(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def living_start_from_archive(archive_dir: str, raw_c, heating: bool, since_change_min, now: datetime,
+                              settle_min=None, enabled: bool = True) -> dict:
+    """living_start_estimate over the newest organic plan in the archive (the
+    wrapper's task.executor entry). The archive is read only when the estimate
+    needs it. Never raises: any error is raw env4 with source "fallback:error"."""
+    try:
+        plan = None
+        since = _finite_or_none(since_change_min)
+        settled = not heating and since is not None and since >= _settle(settle_min)
+        if enabled and not settled and _finite_or_none(raw_c) is not None:
+            plan = next(iter_organic_plans(archive_dir, since=now - timedelta(minutes=CHAIN_MAX_AGE_MIN + STEP_MIN),
+                                           until=now), None)
+        return living_start_estimate(raw_c, heating, since_change_min, plan, now, settle_min, enabled)
+    except Exception as e:
+        raw = _finite_or_none(raw_c)
+        return {"start_c": raw, "raw_c": raw, "chained_c": None, "source": f"fallback:error {type(e).__name__}",
+                "settle_min": _settle(settle_min)}
 
 
 # ---- the thermal step in force ----------------------------------------------

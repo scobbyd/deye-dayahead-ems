@@ -8,7 +8,8 @@
 # forecast attribute is > 16 kB and is dropped (see the epex_predictor sensor).
 # No recorder-visible attribute here, one JSON line per capture on disk:
 #   /config/emhass/epex_raw/YYYY-MM.jsonl   {"issued_utc": ..., "body": {...}}
-# about 37 kB per line, 2 a day. Reader: an internal tool.
+# about 37 kB per line at hours=120, ~50 kB at hours=192 (since 2026-10-20,
+# for lead days 5-6 and a whole lead-4 day across DST), 2 a day. Reader: an internal tool.
 #
 # 12:05 local: the last read of tomorrow as a pure forecast, before the
 # auction publishes (~13:00). 00:05 local: the overnight refresh, D+2 in view.
@@ -21,7 +22,7 @@ input_boolean:
 
 shell_command:
   emhass_epex_capture: |
-    sh -c 'd=/config/emhass/epex_raw; mkdir -p "$d"; b=$(curl -sf --max-time 60 "https://epexpredictor.batzill.com/prices?region=NL&surcharge=0&taxPercent=0&unit=EUR_PER_KWH&hours=120&timezone=UTC") && [ -n "$b" ] && printf "{\"issued_utc\":\"%s\",\"body\":%s}\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$b" >> "$d/$(date -u +%Y-%m).jsonl"'
+    sh -c 'd=/config/emhass/epex_raw; mkdir -p "$d"; b=$(curl -sf --max-time 60 "https://epexpredictor.batzill.com/prices?region=NL&surcharge=0&taxPercent=0&unit=EUR_PER_KWH&hours=192&timezone=UTC") && [ -n "$b" ] && printf "{\"issued_utc\":\"%s\",\"body\":%s}\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$b" >> "$d/$(date -u +%Y-%m).jsonl"'
 
 automation:
   - id: emhass_epex_capture

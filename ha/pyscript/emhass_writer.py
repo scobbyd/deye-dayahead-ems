@@ -22,7 +22,15 @@ Services
                                                in dry a restore writes the baseline,
                                                never the plan
 
-Spec: an internal design note
+The lever set (2026-10-21): input_boolean.emhass_writer_tou_levers off is
+the amps writer (the discharge clamp holds and rates the pack), on the TOU
+levers (program 6 SOC 100 with grid charging off holds, program 6 power rates a
+sale, the SOC-floor kill is that hold, verified by a direct register read). Off,
+every tick also publishes what the TOU levers would write (shadow_record,
+shadow_diff), written nowhere.
+
+Spec: an internal design note,
+an internal design note
 """
 import importlib.util as _ilu
 _spec = _ilu.spec_from_file_location("emhass_core", "/config/pyscript_helpers/emhass_core.py")
@@ -54,7 +62,27 @@ NOTIFY = ENTITIES["notify"].split(".", 1)[-1]   # the notify service the writer'
 PLANT_SOURCE = core.plant.SOURCE
 # The arming switch (emhass_writer.yaml): off, nothing is written in any mode.
 ARMED = "input_boolean.emhass_writer_armed"
-READBACK_S = 150                   # the "up to 2 minutes" allowance; the power moves within 30 s
+# The lever set (emhass_writer.yaml): off (or missing) = amps, on = TOU levers.
+TOU_LEVERS = "input_boolean.emhass_writer_tou_levers"
+# THE HOLD IS VERIFIED ON THE REGISTERS (2026-10-21 07:07): a write through the
+# Solarman integration can report success and not land. The entity shows the
+# new value at once (optimistic) and the next poll the old one; work_mode and
+# program_6_power did not land that morning while the rest of the burst did. A
+# normal field is corrected by the next tick (it diffs against the poll); a
+# hold that must stop the pack now cannot wait 15 minutes or more (the guard
+# holds a reverted read one tick, and a reverted switch restarts the 35-minute
+# cap). So under the TOU levers, after a kill write, and after any write of
+# the grid charging switch off while program 6 SOC stands at 50 or above (a
+# grid charge into the hold: the switch alone stops it, review 2026-10-21),
+# the tick reads the two registers that make the hold straight from the
+# inverter (deye_p3.yaml: 0x0082 grid charging switch, 1 = on; 0x00AB program
+# 6 SOC in %) and rewrites a mismatched field once, in write order. A read that
+# fails or times out is "unverified" and rewrites nothing.
+HOLD_REGISTERS = {"battery_grid_charging": 0x0082, "program_6_soc": 0x00AB}
+HOLD_VERIFY_DELAY_S = 5           # let the Modbus write settle before the read
+HOLD_READ_TIMEOUT_S = 10          # a hung read must not stall the tick
+HOLD_SOC_PCT = 50.0               # program 6 SOC at or above this with the switch off is the hold
+READBACK_S = 150                  # the "up to 2 minutes" allowance; the power moves within 30 s
 POLL_S = 3
 TZ = ZoneInfo(hass.config.time_zone)
 
@@ -88,6 +116,10 @@ def _armed():
     return _get(ARMED) == "on"
 
 
+def _levers():
+    return "tou" if _get(TOU_LEVERS) == "on" else "amps"
+
+
 def _mode():
     if PLANT_SOURCE is None or not _armed():
         return "dry"
@@ -105,7 +137,7 @@ def _num(entity_id, default):
 def _read(field):
     """One lever as the core wants it: bool for a switch, float for a number,
     str for a select, None when unavailable."""
-    eid = core.WRITER_ENTITY[field]
+    eid = core.WRITER_ENTITY_TOU[field]
     raw = _get(eid)
     if raw in (None, "unknown", "unavailable", ""):
         return None
@@ -119,15 +151,15 @@ def _read(field):
     return str(raw)
 
 
-def _standing():
-    return {f: _read(f) for f in core.WRITER_ENTITY}
+def _standing(levers):
+    return {f: _read(f) for f in core.writer_fields(levers)}
 
 
 def _write(field, value):
     """Write one lever and wait for the readback. Returns the latency in
     seconds, or None on a timeout (the core marks the tick degraded and the
     next tick retries, because the standing value still differs)."""
-    eid = core.WRITER_ENTITY[field]
+    eid = core.WRITER_ENTITY_TOU[field]
     dom = eid.split(".", 1)[0]
     if _read(field) is None:          # unavailable on entry: do not wait 150 s for a readback that cannot come
         log.warning(f"emhass writer: {field} is unavailable, write skipped")
@@ -182,7 +214,11 @@ def _memory_store(standing, seen, tick_ts):
 def _publish(doc):
     attrs = {k: doc.get(k) for k in ("tick_ts", "plan_ts", "intent", "next_intent", "held", "record", "diff",
                                      "writes", "written", "failed", "write_counts", "status", "unavailable",
-                                     "standing", "suspect", "ceilings", "safety_writes", "soc_floor", "heat_cut")}
+                                     "standing", "suspect", "ceilings", "safety_writes", "soc_floor", "heat_cut",
+                                     "levers", "shadow_record", "shadow_diff")}
+    for k in ("overrides", "hold_verify", "shadow_error"):           # only on a tick that has them
+        if k in doc:
+            attrs[k] = doc[k]
     attrs.update(friendly_name="EMHASS writer", icon="mdi:pencil-lock", armed=_armed(), plant=PLANT_SOURCE)
     state.set(STATUS, doc["mode"], new_attributes=attrs)
     state.set(HEARTBEAT, doc["tick_ts"], new_attributes={"friendly_name": "EMHASS writer heartbeat",
@@ -207,11 +243,13 @@ def emhass_writer_tick(restore=False, yield_to_running=False):
     task.unique("emhass_writer", kill_me=bool(yield_to_running))
     now = _now()
     mode = _mode()
+    levers = _levers()
+    tou = levers == "tou"
     if not _COUNTS["loaded"]:
         _COUNTS["counts"] = task.executor(core.last_counts, WRITER_DIR, now)
         _COUNTS["loaded"] = True
     step = task.executor(core.step_in_force, ARCHIVE, now) if mode != "off" else None
-    raw = _standing()
+    raw = _standing(levers)
     # The phantom guard (core.guard_standing): a register that reads differently
     # from what the writer last saw, with no write of its own since, is held at
     # the remembered value for one tick. The Solarman settings block returns a
@@ -220,10 +258,20 @@ def emhass_writer_tick(restore=False, yield_to_running=False):
     standing, suspect = core.guard_standing(mem_standing, mem_seen, raw)
     if suspect:
         log.warning(f"emhass writer: suspect read held against memory {suspect}")
+    tick_standing = standing
+    if not tou:
+        # The amps record never moves program 6 power, so it is read outside the
+        # guard and its memory: a value a tou sale left standing (the flag turned
+        # off) is taken back to 12 000 by the core, and the shadow reads it.
+        tick_standing = dict(standing, program_6_power=_read("program_6_power"))
     # The ceilings (core.writer_ceilings) hold in every mode: the SOC-floor kill
-    # holds the discharge clamp at 0 A while the real SOC is under the floor.
-    # The heat backstop caps every battery current at the cut power while the
-    # 1 h mean pack temperature is at or above the cut (released 1 °C under it).
+    # holds the discharge clamp at 0 A (amps) or sets the TOU hold and program 6
+    # power 12 000 (tou, an override: core.writer_overrides) while the real SOC
+    # is under the floor. The heat backstop caps every battery current at the
+    # cut power (amps), or the two charge currents and program 6 power (tou,
+    # the discharge clamp stays at 240 A), while the 1 h mean pack temperature
+    # is at or above the cut (released 1 °C under it). The shadow takes the
+    # tou ceilings.
     soc, floor_pct = _soc_floor()
     was = _CEIL["soc_floor"]
     tripped = core.soc_floor_tripped(was, soc, floor_pct)
@@ -234,10 +282,27 @@ def emhass_writer_tick(restore=False, yield_to_running=False):
     _CEIL["heat"] = hot
     pack_v = _num(PACK_V, None)
     heat_a = core.heat_cut_amps(cut_kw, pack_v) if hot else {}
-    doc = task.executor(core.writer_tick, mode, standing, step, pack_v, now, _COUNTS["counts"],
-                        core.DEYE_CLAMP_DEADBAND_A, suspect, None,
-                        core.writer_ceilings(soc_floor_tripped=tripped, heat_cut_a=heat_a),
-                        _num(PACK_I, None), bool(restore) or _PENDING["restore"])
+    heat_tou = core.heat_cut_amps(cut_kw, pack_v, "tou") if hot else {}
+    pack_i = _num(PACK_I, None)
+    restoring = bool(restore) or _PENDING["restore"]
+    tou_ceil = core.writer_ceilings(soc_floor_tripped=tripped, heat_cut_a=heat_tou, levers="tou")
+    tou_over = core.writer_overrides(tripped)
+    doc = task.executor(core.writer_tick, mode, tick_standing, step, pack_v, now, _COUNTS["counts"],
+                        core.DEYE_CLAMP_DEADBAND_A, suspect, {"levers": "tou"} if tou else None,
+                        tou_ceil if tou else core.writer_ceilings(soc_floor_tripped=tripped, heat_cut_a=heat_a),
+                        pack_i, restoring, tou_over if tou else None)
+    doc["levers"] = levers
+    if not tou:
+        # The shadow day (spec 2026-10-21 section 9): what the TOU levers would
+        # write against the same registers, published and archived, never written.
+        # A shadow that raises is logged and never stops the amps tick (review
+        # 2026-10-21).
+        try:
+            doc.update(task.executor(core.writer_shadow, mode, tick_standing, step, pack_v, now, tou_ceil,
+                                     tou_over, pack_i, restoring))
+        except Exception as e:
+            log.warning(f"emhass writer: the TOU shadow raised {e!r}; the amps tick goes on")
+            doc["shadow_error"] = repr(e)
     doc["soc_floor"] = {"tripped": tripped, "soc": soc, "floor": floor_pct}
     doc["heat_cut"] = {"tripped": hot, "temp": temp, "cut_c": cut_c, "kw": cut_kw, "active": bool(heat_a)}
     if PLANT_SOURCE is None:
@@ -256,14 +321,22 @@ def emhass_writer_tick(restore=False, yield_to_running=False):
         _COUNTS["counts"] = doc["write_counts"]
     elif not doc["writes"]:
         _PENDING["restore"] = False
+    if tou:
+        want, cause = _hold_writes(doc, tripped)
+        if want:
+            doc["hold_verify"] = _verify_hold(want, cause, doc)
     believed, seen = core.guard_memory(raw, standing, doc["written"], doc["failed"])
     _memory_store(believed, seen, doc["tick_ts"])
+    try:                                   # the previous tick's faults, before _publish replaces them
+        prev = state.getattr(STATUS) or {}
+    except NameError:
+        prev = {}
     _publish(doc)
     task.executor(core.append_tick, WRITER_DIR, now, doc)
-    if doc["failed"] or (mode == "live" and doc["status"] in ("stale", "degraded")):
+    if core.alert_due(doc, prev.get("failed"), prev.get("unavailable")):
         _notify(doc["status"], doc, now)
     if tripped and was is False and _armed():   # the drop only; the release is silent (2026-09-27); disarmed nothing was capped
-        _notify_soc_floor(soc, floor_pct, mode)
+        _notify_soc_floor(soc, floor_pct, mode, levers)
     if hot and heat_was is False and heat_a and _armed():
         _notify_heat_cut(temp, cut_c, cut_kw, mode)
     log.info(f"emhass writer: {doc['status']} mode {mode} intent {doc['intent']} -> {doc['next_intent']} "
@@ -271,10 +344,159 @@ def emhass_writer_tick(restore=False, yield_to_running=False):
     return {k: doc[k] for k in ("status", "intent", "next_intent", "held", "record", "written", "failed")}
 
 
-def _notify_soc_floor(soc, floor_pct, mode):
+def _notify_soc_floor(soc, floor_pct, mode, levers="amps"):
+    until = f"{floor_pct + core.SOC_FLOOR_RELEASE_PTS:.0f} %"
+    held = (f"TOU hold (program 6 SOC 100, grid charging off) until {until}." if levers == "tou"
+            else f"Discharge clamp held at 0 A until {until}.")
     service.call("notify", NOTIFY, title="Battery SOC floor: discharge stopped",
-                 message=f"SOC {soc} % against a floor of {floor_pct:.0f} % (writer {mode}). "
-                         f"Discharge clamp held at 0 A until {floor_pct + core.SOC_FLOOR_RELEASE_PTS:.0f} %.")
+                 message=f"SOC {soc} % against a floor of {floor_pct:.0f} % (writer {mode}). " + held)
+
+
+def _solarman_device():
+    """The Solarman device id of the inverter (the device of the program 6 SOC
+    entity), None when the registry does not know it."""
+    try:
+        from homeassistant.helpers import entity_registry as er
+        ent = er.async_get(hass).async_get(core.WRITER_ENTITY_TOU["program_6_soc"])
+        return ent.device_id if ent else None
+    except Exception as e:
+        log.warning(f"emhass writer: no Solarman device for the kill check: {e!r}")
+        return None
+
+
+def _hold_writes(doc, tripped):
+    """([field, value] in write order, cause) of the tick's hold writes to read
+    back, ([], None) when there is nothing to check. "kill": the SOC-floor
+    kill wrote the switch or program 6 SOC. "grid_charge_exit": the switch was
+    written off while program 6 SOC stands at HOLD_SOC_PCT or above, so the
+    switch alone stops the import. Attempted writes count, read back or not."""
+    attempted = {}
+    for f, v, _lat in doc["written"] + doc["failed"]:
+        attempted[f] = v
+    order = [f for f, _v in doc["writes"] if f in attempted and f in HOLD_REGISTERS]
+    for f in attempted:                       # a write outside doc["writes"] (none today) still counts, after
+        if f in HOLD_REGISTERS and f not in order:
+            order.append(f)
+    want = [[f, attempted[f]] for f in order]
+    if not want:
+        return [], None
+    if tripped:
+        return want, "kill"
+    p6_up = attempted.get("program_6_soc")
+    try:
+        p6_up = float(p6_up) >= HOLD_SOC_PCT
+    except Exception:
+        p6_up = False
+    if p6_up and not (doc.get("record") or {}).get("battery_grid_charging"):
+        # THE HOLD ENTRY (re-review 2026-10-21): program 6 SOC raised to the hold
+        # on a record without a grid charge. If the switch that reads off is
+        # really on (a phantom-held revert) that 100 is a grid charge, so the
+        # switch register is read back too, written or not, the switch first.
+        sw = [["battery_grid_charging", False]] if "battery_grid_charging" not in attempted else []
+        return sw + want, "hold_entry"
+    if attempted.get("battery_grid_charging") is False:
+        p6 = attempted.get("program_6_soc", (doc.get("standing") or {}).get("program_6_soc"))
+        try:
+            if float(p6) >= HOLD_SOC_PCT:
+                return want, "grid_charge_exit"
+        except Exception:
+            return want, "grid_charge_exit"   # program 6 SOC unknown: read it back
+    return [], None
+
+
+def _read_block(device, lo, n):
+    return service.call("solarman", "read_holding_registers", blocking=True, return_response=True,
+                        device=device, address=lo, count=n)
+
+
+def _read_hold_registers(device):
+    """{field: raw register value} straight from the inverter (one block read
+    0x0082..0x00AB), None when the read fails or does not answer within
+    HOLD_READ_TIMEOUT_S (the call runs in its own task, cancelled then)."""
+    lo = min(HOLD_REGISTERS.values())
+    n = max(HOLD_REGISTERS.values()) - lo + 1
+    try:
+        t = task.create(_read_block, device, lo, n)
+        done, pending = task.wait({t}, timeout=HOLD_READ_TIMEOUT_S)
+        if t in pending:
+            task.cancel(t)
+            log.warning(f"emhass writer: the hold register read did not answer within {HOLD_READ_TIMEOUT_S} s")
+            return None
+        r = t.result()
+    except Exception as e:
+        log.warning(f"emhass writer: the hold register read raised {e!r}")
+        return None
+    if not isinstance(r, dict):
+        return None
+    out = {}
+    for f, a in HOLD_REGISTERS.items():
+        v = r.get(a, r.get(str(a)))
+        try:
+            out[f] = int(v)
+        except Exception:
+            out[f] = None
+    return out
+
+
+def _hold_mismatch(read, want):
+    """[field, register, expected] for every hold field whose register does not
+    hold the written value (a switch reads 1 on, 0 off)."""
+    out = []
+    for f, v in want:
+        exp = (1 if v else 0) if isinstance(v, bool) else int(round(float(v)))
+        got = read.get(f)
+        if got != exp:
+            out.append([f, got, exp])
+    return out
+
+
+def _verify_hold(want, cause, doc):
+    """Read the hold back from the registers after its writes and rewrite a
+    field that did not land, once, in write order (the switch before program
+    6 SOC). A read that fails is "unverified" and rewrites nothing. Returns
+    what the tick archives; status landed, landed_after_retry, did_not_land,
+    unverified or no_device."""
+    res = {"cause": cause, "want": want, "read": None, "mismatch": [], "retried": [], "after": None,
+           "status": "landed"}
+    device = _solarman_device()
+    if device is None:
+        res["status"] = "no_device"
+        return res
+    task.sleep(HOLD_VERIFY_DELAY_S)
+    res["read"] = _read_hold_registers(device)
+    if res["read"] is None:
+        res["status"] = "unverified"
+        log.warning(f"emhass writer: the hold ({cause}) could not be read back from the registers; "
+                    f"nothing rewritten, the next tick diffs again")
+        return res
+    res["mismatch"] = _hold_mismatch(res["read"], want)
+    if not res["mismatch"]:
+        return res
+    log.warning(f"emhass writer: the hold ({cause}) did not land on the inverter registers {res['mismatch']} "
+                f"(field, register, expected), rewriting once")
+    values = {f: v for f, v in want}
+    counts = dict(doc.get("write_counts") or {})
+    for f in [m[0] for m in res["mismatch"]]:          # want is in write order: the switch before program 6 SOC
+        res["retried"].append([f, values[f], _write(f, values[f])])
+        counts[f] = int(counts.get(f, 0)) + 1
+    doc["write_counts"] = counts
+    _COUNTS["counts"] = counts
+    task.sleep(HOLD_VERIFY_DELAY_S)
+    res["after"] = _read_hold_registers(device)
+    if res["after"] is None:
+        res["status"] = "unverified"
+        log.warning(f"emhass writer: the hold ({cause}) retry could not be read back from the registers")
+        return res
+    still = _hold_mismatch(res["after"], [[f, values[f]] for f, _g, _e in res["mismatch"]])
+    if not still:
+        res["status"] = "landed_after_retry"
+        return res
+    res["status"] = "did_not_land"
+    log.error(f"emhass writer: the hold ({cause}) still did not land after the retry {still}")
+    service.call("notify", NOTIFY, title="Battery hold did not land",
+                 message=f"Program 6 SOC / grid charging read back {still} (field, register, expected) "
+                         f"after a retry ({cause}). The next tick writes again. Check the inverter.")
+    return res
 
 
 def _notify_heat_cut(temp, cut_c, cut_kw, mode):

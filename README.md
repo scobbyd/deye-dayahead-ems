@@ -227,10 +227,10 @@ The `plant` attribute of `sensor.emhass_writer` shows the file in force
 | `battery.capacity_kwh`, `p_nom_kw`, `pack_voltage_v` | usable energy; power limit each way as the planner sees it; nominal voltage (the writer uses the measured one and falls back to this) | must |
 | `battery.current_max_a` | the current registers' ceiling, and the value both clamps return to in the baseline. Never above what your pack and BMS allow | must |
 | `battery.soc_min`, `soc_max`, `soc_final_target` | the planner's SOC band (live values: the helpers `emhass_soc_min`, `_max`); the horizon-end SOC | must; the last may leave |
-| `battery.eta_charge`, `eta_discharge`, `r_ohm`, `side_loss_a`, `side_loss_b_kw` | the loss model: stage efficiencies, the pack-plus-cable resistance the port voltage sees, the cell-to-port loss | may leave (the reference's measured values; refit or accept) |
+| `battery.r_ohm`, `side_loss_a`, `side_loss_b_kw` | the loss model: the pack-plus-cable resistance the port voltage sees, the cell-to-port loss | may leave (the reference's measured values; refit or accept) |
 | `inverter.model`, `p_nom_kw` | a label; the DC-AC bridge rating each way | must (the label is optional) |
 | `inverter.grid_charge_ac_max_w` | the grid-only charge ceiling at the AC side | must for a model other than the 12 kW one |
-| `inverter.eta_bridge`, `q_port_kw_per_kw2`, `q_bridge_kw_per_kw2`, `standby_load_w`, `eta_v2`, `eta_v3` | the inverter loss model and the stress pricing | may leave (reference values; refit or accept) |
+| `inverter.eta` (`dc_ac`, `ac_dc`, `charge`, `discharge`), `eta_bridge`, `q_port_kw_per_kw2`, `q_bridge_kw_per_kw2`, `standby_load_w` | the plant every solve posts (linear parts as efficiencies, quadratic parts as the stress pricing, the standby in the load) | may leave (reference values; refit or accept) |
 | `registers` | what the current registers deliver against what they ask (below) | may leave; refit on your unit, or neutralise |
 | `baseline` | the register state the writer returns the inverter to | must: it is your inverter's resting state |
 | `grid.cap_w` | the grid connection, W each way | must |
@@ -349,17 +349,17 @@ The intents, read off the plan's battery and grid power (deadband 100 W each):
 | any step the plan cuts the microinverter | | `microinverter_export_cut_off` on |
 
 The export rule: export shuts only when the all-in sell price is negative and
-the pack is above 90 %. With `input_boolean.emhass_physics_v2` on, the plan's
-battery power is the DC bus and the writer converts it to the port power, with the
-efficiencies the plan was solved on.
+the pack is above 90 %. The plan's battery power is the DC bus and the writer
+converts it to the port power, with the efficiencies the plan was solved on.
 
-`input_boolean.emhass_physics_v3` (off by default) refits the v2 plant on two
-months of the reference site's history (2-12 kW): battery -> AC 36,6 P + 3,07 P^2
-W (P in kW), AC -> port 12,6 P + 3,03 P^2. Discharge efficiency becomes 0,978. The
-grid-charge rectifier `ac_dc` becomes 1,000: v2's 0,990 linearised the AC -> port
-path including the DC-DC stage's quadratic loss, which the LP prices again through
-`q_port_kw_per_kw2`, so v2 over-books a grid charge by about 1-1,5 points. Measure
-your own inverter before you turn it on.
+The plant (`inverter.eta` in plant.json) is the reference site's measured loss map,
+refit on two months of history (2-12 kW): battery -> AC 36,6 P + 3,07 P^2 W (P in kW),
+AC -> port 12,6 P + 3,03 P^2. That gives discharge 0,978, charge 0,977, bridge 0,981
+inverting and 1,000 rectifying: the measured linear AC -> port loss is below the
+DC-DC stage's own, and the quadratic parts are priced as stress. It is the only
+physics since 2026-12; the earlier `physics_v2` / `physics_v3` switches and the
+June-model efficiencies (0,961 / 0,957) are gone. Measure your own inverter and set
+`inverter.eta` to it.
 
 The trade floor: a sale or a grid charge under 60 A is not worth a mode
 switch, so the record that stands stays (`held` true). A small trade that
@@ -596,7 +596,7 @@ want the baseline in place.
 | file | creates |
 |---|---|
 | `ha/packages/emhass/emhass_writer.yaml` | `input_boolean.emhass_writer_armed`, `input_boolean.emhass_writer_tou_levers` (the lever set, off = amps), `input_select.emhass_writer_mode`, `script.emhass_deye_baseline`, the six automations under [The YAML watchdogs](#the-yaml-watchdogs) |
-| `ha/packages/emhass/emhass_helpers.yaml` | `input_boolean.emhass_shadow_enabled` (the planner's master switch: without it no plan is archived and the writer falls back to the baseline), `emhass_ml_enabled` (load model fit and tune; turn on at day 10), `emhass_salderen` (Dutch net metering: energy tax 0 while on), `emhass_physics_v2` (loss map v2 on every solve and in the writer), `emhass_physics_v3` (the 2026-12 refit on top of v2: discharge 0,978, grid-charge `ac_dc` 1,000; acts only with v2 on), `emhass_deadline_aware` (no solve later than 10 s before the horizon start; a heat-topology solve gets a solver limit that leaves time for the battery-only solve), four `dash_shadow_*` for a private dashboard; the tariff, knob, temperature-ramp and heat-backstop `input_number`s, one line each in `ha/scripts/seed_helpers.sh`; `input_datetime.emhass_soc_target_at`; two A/B scripts |
+| `ha/packages/emhass/emhass_helpers.yaml` | `input_boolean.emhass_shadow_enabled` (the planner's master switch: without it no plan is archived and the writer falls back to the baseline), `emhass_ml_enabled` (load model fit and tune; turn on at day 10), `emhass_salderen` (Dutch net metering: energy tax 0 while on), `emhass_deadline_aware` (no solve later than 10 s before the horizon start; a heat-topology solve gets a solver limit that leaves time for the battery-only solve), four `dash_shadow_*` for a private dashboard; the tariff, knob, temperature-ramp and heat-backstop `input_number`s, one line each in `ha/scripts/seed_helpers.sh`; `input_datetime.emhass_soc_target_at`; two A/B scripts |
 | `ha/packages/emhass/emhass_pack_temp.yaml` | `sensor.emhass_pack_temp_1h`, the 1 h mean pack temperature the ramp and the heat backstop read |
 | `ha/packages/emhass/emhass_curtailment.yaml` | `sensor.pv_curtailment_active` (1 when the SOC is above 95 % and export is off), for the PV reconstruction |
 | `ha/packages/emhass/emhass_prices.yaml` | `sensor.emhass_buy_price_now` = (day-ahead + tax + fee) x (1 + BTW), `sensor.emhass_sell_price_now` = (day-ahead - feed-in fee) x (1 + BTW) |

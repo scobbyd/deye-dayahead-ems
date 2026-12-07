@@ -11,8 +11,6 @@
     "p_nom_kw": 12.5,
     "pack_voltage_v": 51.2,
     "current_max_a": 240.0,
-    "eta_charge": 0.961,
-    "eta_discharge": 0.957,
     "soc_min": 0.10,
     "soc_max": 1.00,
     "soc_final_target": 0.50,
@@ -28,8 +26,7 @@
     "q_bridge_kw_per_kw2": 0.0005,
     "standby_load_w": 90.0,
     "grid_charge_ac_max_w": 11300.0,
-    "eta_v2": {"dc_ac": 0.981, "ac_dc": 0.990, "charge": 0.977, "discharge": 0.977},
-    "eta_v3": {"dc_ac": 0.981, "ac_dc": 1.000, "charge": 0.977, "discharge": 0.978}
+    "eta": {"dc_ac": 0.981, "ac_dc": 1.000, "charge": 0.977, "discharge": 0.978}
   },
   "registers": {
     "discharge_short_slope": 0.030,

@@ -19,7 +19,7 @@ from .deye import (clamp_write, deye_command, DEYE_BASELINE, DEYE_CLAMP_DEADBAND
                    DEYE_PROGRAM_POWER_MAX_W, DEYE_PROGRAM_POWER_OFFSET_W, DEYE_TIER, DEYE_TIER_TOU, LEVERS,
                    DEYE_BATT_DEADBAND_W, DEYE_GRID_DEADBAND_W, loaded_voltage, quantise_amps, setpoint_write)
 from .archive import ARCHIVE_REACH, iter_organic_plans
-from .objective import bus_to_port_w, is_v2, ETA_C_V2, ETA_D_V2
+from .objective import bus_to_port_w, ETA_D
 from .plant import PLANT
 
 
@@ -32,13 +32,14 @@ from .plant import PLANT
 WRITER_STALE_MIN = 60.0
 
 
-def _plan_bus_etas(doc: dict) -> tuple[float, float]:
-    """(eta_c, eta_d) the plan's own v2 solve posted (v3 refits eta_d), so the
-    writer turns the bus into the port with the physics the plan was solved
-    on. A payload without them keeps the v2 constants."""
+def _plan_bus_etas(doc: dict) -> tuple[float, float] | None:
+    """(eta_c, eta_d) the plan's own solve posted, so the writer turns the bus
+    into the port with the physics the plan was solved on; None for a payload
+    without them (a plan archived before 2026-09-30, where P_batt is the port)."""
     pay = doc.get("payload") or {}
-    return (float(pay.get("battery_charge_efficiency", ETA_C_V2)),
-            float(pay.get("battery_discharge_efficiency", ETA_D_V2)))
+    if "battery_charge_efficiency" not in pay:
+        return None
+    return (float(pay["battery_charge_efficiency"]), float(pay.get("battery_discharge_efficiency", ETA_D)))
 
 
 def step_in_force(archive_dir: str, now: datetime, stale_min: float = WRITER_STALE_MIN) -> dict | None:
@@ -61,7 +62,6 @@ def step_in_force(archive_dir: str, now: datetime, stale_min: float = WRITER_STA
                 "micro_cut": bool(cuts[i]) if i < len(cuts) else False,
                 "next_micro_cut": bool(cuts[i + 1]) if i + 1 < len(cuts) else False,
                 "rows": rows, "cuts": [bool(cuts[j]) if j < len(cuts) else False for j in range(n)],
-                "physics_v2": is_v2(doc.get("knobs")),
                 "etas": _plan_bus_etas(doc),
                 "p_max_w": _as_float((doc.get("knobs") or {}).get("batt_power_max_w")),
                 "stale": age > timedelta(minutes=float(stale_min))}
@@ -325,12 +325,13 @@ def compile_step(step: dict, pack_v: float | None, margin: bool = True,
         sell = row.get("unit_prod_price")
         soc = row.get("SOC_opt")          # the plan's SOC after the step, a fraction; drives the export rule
         p_batt = float(row["P_batt"])
-        if step.get("physics_v2"):
-            # Loss map v2: P_batt is the DC bus; the pack moves the port power
-            # that puts the PLANNED cell power through the cells, so the SOC
-            # follows the plan and the quadratic loss lands on the grid, where
-            # the stress cost already prices it.
-            p_batt = bus_to_port_w(p_batt, *(step.get("etas") or (ETA_C_V2, ETA_D_V2)))
+        if step.get("etas"):
+            # P_batt is the DC bus; the pack moves the port power that puts the
+            # PLANNED cell power through the cells, so the SOC follows the plan
+            # and the quadratic loss lands on the grid, where the stress cost
+            # already prices it, with the etas the plan was solved on. A step
+            # without them (a plan from before 2026-09-30) planned the port.
+            p_batt = bus_to_port_w(p_batt, *step["etas"])
         v_row = loaded_voltage(v_oc, p_batt) if v_oc is not None else v
         cmd = deye_command(float(row["P_grid"]), p_batt, v_row, micro_cut=bool(cut),
                            pv_curtail_w=float(row.get("P_PV_curtailment") or 0.0),
@@ -861,7 +862,7 @@ def writer_tick(mode: str, standing: dict, step: dict | None, pack_v: float | No
     doc = {"tick_ts": now.isoformat(timespec="seconds"), "mode": mode, "plan_ts": None,
            "intent": None, "next_intent": None, "held": False, "record": {}, "diff": {}, "writes": [],
            "written": [], "failed": [], "write_counts": dict(counts or {}), "status": "ok",
-           "physics_v2": False, "unavailable": [f for f in fields if standing.get(f) is None],
+           "unavailable": [f for f in fields if standing.get(f) is None],
            "standing": {f: standing.get(f) for f in fields}, "suspect": [list(x) for x in (suspect or [])]}
     if mode != "off" and (pack_v is None or not float(pack_v)):
         doc["unavailable"].append("pack_v")      # spec section 4: an unavailable entity is a baseline attempt
@@ -878,7 +879,7 @@ def writer_tick(mode: str, standing: dict, step: dict | None, pack_v: float | No
         if cmd["intent"] == "grid_charge":
             doc["grid_run_kwh"] = round(run_kwh, 2)
         doc.update(plan_ts=step["plan_ts"], intent=cmd["intent"], next_intent=nxt["intent"] if nxt else None,
-                   held=held, physics_v2=bool(step.get("physics_v2")))
+                   held=held)
     if doc["unavailable"] and mode != "off":
         record, status = baseline_record(levers), "degraded"
     if mode == "dry" and restore:

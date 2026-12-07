@@ -120,62 +120,52 @@ def _step(cur, nxt, micro_cut=False, next_micro_cut=False, stale=False, sell=0.0
             "micro_cut": micro_cut, "next_micro_cut": next_micro_cut, "stale": stale}
 
 
-def test_compile_step_v2_writes_the_port_power_for_the_planned_cells():
+PLANT_ETAS = (core.ETA_C, core.ETA_D)
+
+
+def test_compile_step_writes_the_port_power_for_the_planned_cells():
     st = _step("grid_charge", "grid_charge")
-    v1, _ = core.compile_step(st, 54.0, margin=False)
-    v2, _ = core.compile_step(dict(st, physics_v2=True), 54.0, margin=False)
+    port_step, _ = core.compile_step(st, 54.0, margin=False)                   # a pre-2026-09-30 step: P_batt is the port
+    bus_step, _ = core.compile_step(dict(st, etas=PLANT_ETAS), 54.0, margin=False)
     # INTENT_ROW grid_charge is P_batt -6.000 W on the bus: port 5.958,6 W (bus_to_port_w)
-    port = core.bus_to_port_w(-6000.0, core.ETA_C_V2, core.ETA_D_V2)
+    port = core.bus_to_port_w(-6000.0, *PLANT_ETAS)
     assert port == pytest.approx(-5958.6, abs=0.5)
-    assert v2["battery_grid_charging_current"] < v1["battery_grid_charging_current"]
-    assert v2["intent"] == v1["intent"]
+    assert bus_step["battery_grid_charging_current"] < port_step["battery_grid_charging_current"]
+    assert bus_step["intent"] == port_step["intent"]
 
 
-def test_compile_step_v2_discharge_converts_the_port_power_and_keeps_the_intent():
+def test_compile_step_discharge_converts_the_port_power_and_keeps_the_intent():
     st = _step("export", "export")
-    v1, _ = core.compile_step(st, 54.0, margin=False)
-    v2, _ = core.compile_step(dict(st, physics_v2=True), 54.0, margin=False)
-    port = core.bus_to_port_w(8000.0, core.ETA_C_V2, core.ETA_D_V2)
-    assert port == pytest.approx(8023.5, abs=1.0) and port > 8000.0    # cells 8.188 W (bus / eta_d), then the battery-side model
-    assert v2["intent"] == v1["intent"] == "export"
-    assert v2["battery_max_discharging_current"] >= v1["battery_max_discharging_current"]
+    port_step, _ = core.compile_step(st, 54.0, margin=False)
+    bus_step, _ = core.compile_step(dict(st, etas=PLANT_ETAS), 54.0, margin=False)
+    port = core.bus_to_port_w(8000.0, *PLANT_ETAS)
+    assert port == pytest.approx(core.cells_to_port_w(8000.0 / core.ETA_D)) and port > 8000.0   # cells = bus / eta_d, then the battery side
+    assert bus_step["intent"] == port_step["intent"] == "export"
+    assert bus_step["battery_max_discharging_current"] >= port_step["battery_max_discharging_current"]
 
 
-def test_writer_tick_records_the_physics_of_the_step():
+def test_writer_tick_publishes_no_physics_flag():
     st = _step("export", "export")
-    assert core.writer_tick("dry", STANDING_BASELINE, st, 51.2, NOW, {})["physics_v2"] is False
-    assert core.writer_tick("dry", STANDING_BASELINE, dict(st, physics_v2=True), 51.2, NOW, {})["physics_v2"] is True
-
-
-def test_step_in_force_reads_the_plans_own_physics(tmp_path):
-    arch = str(tmp_path / "plans")
-    t0 = local(2026, 9, 27, 10, 15)
-    plan_ts = local(2026, 9, 27, 10, 13)
-    doc = _doc(plan_ts, t0, 8, ["grid_charge"])
-    core.write_plan_archive(arch, plan_ts, doc)
-    now = local(2026, 9, 27, 10, 20)
-    assert core.step_in_force(arch, now)["physics_v2"] is False      # archived before v2: no flag
-    arch2 = str(tmp_path / "plans2")
-    core.write_plan_archive(arch2, plan_ts, dict(doc, knobs={"physics_v2": 1.0}))
-    assert core.step_in_force(arch2, now)["physics_v2"] is True
+    assert "physics_v2" not in core.writer_tick("dry", STANDING_BASELINE, dict(st, etas=PLANT_ETAS), 51.2, NOW, {})
 
 
 def test_step_in_force_carries_the_plans_own_bus_etas(tmp_path):
-    # physics v3 (2026-12-07) posts eta_d 0,978: the writer converts the bus
-    # with the etas the plan was solved on, the v2 constants when none were posted
+    # the writer converts the bus with the etas the plan was solved on (the
+    # 2026-12-07 refit posts eta_d 0,978, the 09-30 plans 0,977); a plan from
+    # before 2026-09-30 posted none and planned the port
     t0 = local(2026, 12, 7, 1, 15)
     plan_ts = local(2026, 12, 7, 1, 13)
-    doc = dict(_doc(plan_ts, t0, 8, ["grid_charge"]), knobs={"physics_v2": 1.0, "physics_v3": 1.0},
+    doc = dict(_doc(plan_ts, t0, 8, ["grid_charge"]),
                payload={"battery_charge_efficiency": 0.977, "battery_discharge_efficiency": 0.978})
     core.write_plan_archive(str(tmp_path / "a"), plan_ts, doc)
     now = local(2026, 12, 7, 1, 20)
     assert core.step_in_force(str(tmp_path / "a"), now)["etas"] == (0.977, 0.978)
     core.write_plan_archive(str(tmp_path / "b"), plan_ts, dict(doc, payload={}))
-    assert core.step_in_force(str(tmp_path / "b"), now)["etas"] == (core.ETA_C_V2, core.ETA_D_V2)
+    assert core.step_in_force(str(tmp_path / "b"), now)["etas"] is None
     st = dict(core.step_in_force(str(tmp_path / "a"), now))
-    v3, _ = core.compile_step(st, 54.0, margin=False)
-    v2, _ = core.compile_step(dict(st, etas=(core.ETA_C_V2, core.ETA_D_V2)), 54.0, margin=False)
-    assert v3 == v2                                                   # charge eta unchanged: a grid charge compiles the same
+    refit, _ = core.compile_step(st, 54.0, margin=False)
+    v2, _ = core.compile_step(dict(st, etas=(0.977, 0.977)), 54.0, margin=False)
+    assert refit == v2                                                # charge eta unchanged: a grid charge compiles the same
 
 
 def test_writer_fields_are_the_baseline_minus_the_never_written_ones():

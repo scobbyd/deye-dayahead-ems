@@ -18,14 +18,13 @@ from .objective import (
     lp_lists,
     micro_netted,
     cut_thresholds,
-    is_v2,
-    is_v3,
+    archived_bus_physics,
     apply_plant,
     conservatism,
     knobs,
     LIVE_KNOBS,
     plan_etas,
-    SOC_TARGET_MARGIN_V2,
+    SOC_TARGET_MARGIN,
     soc_target_level,
     STANDBY_LOAD_W,
     stress_costs,
@@ -43,8 +42,6 @@ from .actuals import DayActuals
 from .slices import virtual_day
 from .scoring import lambda_for, soc_term
 
-# the standby a v2 document from before 2026-10-09 carries in its load
-ARCHIVED_STANDBY_W = 90.0
 
 
 #
@@ -191,28 +188,18 @@ def _ab_payload(doc: dict, shift: int, overrides: dict, day: date, tz: str, load
     for k in LIVE_KNOBS:
         if k in overrides:
             kn[k] = overrides[k]
-    was_v2, now_v2 = is_v2(archived), is_v2(kn)
-    flip = was_v2 != now_v2
+    # The plant is always today's (one physics since 2026-12-07): the measured
+    # plant keys and limits go on every re-solve. A plan archived before
+    # 2026-09-30 (the June model) also gets the standby draw in its load and the
+    # SOC target margin; a 2026-09-30 v2 plan only changes its etas.
+    flip = not archived_bus_physics(doc)
+    apply_plant(pay, kn)
     if flip:
-        # The whole physics layer follows the flag (loss map v2): plant keys and
-        # limits, the standby draw in the load, the SOC target margin.
-        apply_plant(pay, kn)
-        # on: today's standby; off: the standby the archived solve added (the
-        # document carries it from 2026-10-09; older v2 documents added 90 W)
-        add = STANDBY_LOAD_W if now_v2 else -float(doc.get("standby_load_w") or ARCHIVED_STANDBY_W)
         if pay.get("load_power_forecast"):
-            pay["load_power_forecast"] = [round(l + add, 1) for l in pay["load_power_forecast"]]
+            pay["load_power_forecast"] = [round(l + STANDBY_LOAD_W, 1) for l in pay["load_power_forecast"]]
         if pay.get("soc_target") is not None:
-            t = float(pay["soc_target"])
-            pay["soc_target"] = round(min(t + SOC_TARGET_MARGIN_V2, float(kn["soc_max"])) if now_v2
-                                      else t - SOC_TARGET_MARGIN_V2, 4)
-        notes.append("physics_v2 " + ("on" if now_v2 else "off") + ": plant keys, limits, standby load and SOC "
-                     "target margin follow the flag")
-    elif now_v2 and is_v3(kn) != is_v3(archived):
-        # The 2026-12-07 refit changes the plant keys only (etas); the standby
-        # load, limits and SOC target margin stay those of v2.
-        apply_plant(pay, kn)
-        notes.append("physics_v3 " + ("on" if is_v3(kn) else "off") + ": the v2 plant keys follow the 2026-12-07 refit")
+            pay["soc_target"] = round(min(float(pay["soc_target"]) + SOC_TARGET_MARGIN, float(kn["soc_max"])), 4)
+        notes.append("archived on the June model: today's plant keys, limits, standby load and SOC target margin")
     ramp_keys = ("temp_ramp_start_c", "temp_ramp_end_c", "temp_hurdle_slope", "temp_stress_slope", "pack_temp_used")
     cons_now, cons_was = conservatism(kn), conservatism(knobs(archived))
     if "stress_scale" in overrides or any(k in overrides for k in ramp_keys):
@@ -242,7 +229,7 @@ def _ab_payload(doc: dict, shift: int, overrides: dict, day: date, tz: str, load
             pay[key] = float(overrides[k])
     if "batt_power_max_w" in overrides:
         pay["battery_charge_power_max"], pay["battery_discharge_power_max"] = \
-            batt_power_limits(overrides["batt_power_max_w"], v2=is_v2(kn))
+            batt_power_limits(overrides["batt_power_max_w"])
     if (flip or "battery_stress_ct" in overrides or "inverter_stress_ct" in overrides) \
             and pay.get("load_cost_forecast") and pay.get("prod_price_forecast"):
         # Re-derive the stress on the posted nominal and the current Q; a set ct

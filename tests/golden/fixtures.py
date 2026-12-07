@@ -198,7 +198,9 @@ class StubSolver:
     naive-mpc-optim stamps them from the ceil of now."""
 
     def __init__(self, t0: datetime, status: str = "Optimal", curtail: bool = True,
-                 eta_c: float = 0.961, eta_d: float = 0.957, capacity_kwh: float = 48.2):
+                 eta_c: float = 0.977, eta_d: float = 0.978, capacity_kwh: float = 48.2):
+        # the defaults are the add-on's config.json, which carries the measured plant
+        # since 2026-12-07 (0,961 / 0,957 before); a payload's own etas win
         self.t0, self.status, self.curtail = t0, status, curtail
         self.eta_c, self.eta_d, self.cap_kwh = eta_c, eta_d, capacity_kwh
         self.calls: list[dict] = []

@@ -702,7 +702,8 @@ def test_run_plan_legacy_convention_splits_the_growatt_out_of_pv_and_into_the_lo
     body = stub.posts[0][1]
     micro = [round(c * 0.3, 1) for c in combined]                 # 0,6 of the array x 0,5 share
     assert body["pv_power_forecast"] == pytest.approx([round(c - m, 1) for c, m in zip(combined, micro)])
-    assert body["load_power_forecast"] == pytest.approx([round(l - m, 1) for l, m in zip(load_only, micro)])
+    # the load carries the Deye's standby (the measured plant, every solve)
+    assert body["load_power_forecast"] == pytest.approx([round(l + core.STANDBY_LOAD_W - m, 1) for l, m in zip(load_only, micro)], abs=0.11)
     # the must-take half is gone from PV entirely, and the two halves still sum
     assert sum(body["pv_power_forecast"]) + sum(micro) == pytest.approx(sum(combined))
     assert res["pv_split"] is True
@@ -751,7 +752,7 @@ def test_run_plan_sends_gross_pv_and_the_profile_by_default(stub, tmp_path):
     assert res["ok"], res
     body = stub.posts[0][1]
     assert body["pv_power_forecast"] == pytest.approx(combined)
-    assert body["load_power_forecast"] == pytest.approx(load_only)
+    assert body["load_power_forecast"] == pytest.approx([l + core.STANDBY_LOAD_W for l in load_only], abs=0.06)
     assert min(body["load_power_forecast"]) >= 0
     micro = [round(c * 0.3, 1) for c in combined]                 # 0,6 of the array x 0,5 share, still known
     assert res["pv_split"] is True
@@ -805,6 +806,7 @@ def test_run_plan_cuts_the_growatt_when_curtailment_outweighs_it(stub, tmp_path)
     stub.plan_fn = plan_fn
     aux_kwh, micro, idx = _today_micro_kwh(inp, t0, n, now)
     load_w, _ = core.load_series(t0, n, AMS, inp["load_days"], inp.get("load_now_w"))
+    load_w = [l + core.STANDBY_LOAD_W for l in load_w]                      # the Deye's standby rides on the load
     res = core.run_plan(inp)
     assert res["ok"], res
     assert res["aux_cut_active"] is True and res["aux_cut_steps"] == len(idx)
@@ -911,6 +913,7 @@ def test_run_plan_cut_in_gross_mode_moves_the_growatt_out_of_todays_pv(stub, tmp
     _aux_kwh, micro, idx = _today_micro_kwh(inp, t0, n, now)
     combined, _ = core.pv_series(t0, n, inp["solcast_today"], inp["solcast_tomorrow"])
     load_w, _ = core.load_series(t0, n, AMS, inp["load_days"], inp.get("load_now_w"))
+    load_w = [l + core.STANDBY_LOAD_W for l in load_w]                      # the Deye's standby rides on the load
     res = core.run_plan(inp)
     assert res["ok"], res
     assert res["aux_cut_active"] is True and len(stub.posts) == 2
@@ -968,7 +971,8 @@ def test_run_plan_load_exact_w_overrides_the_profile_step_by_step(stub, tmp_path
     micro = [round(c * 0.3, 1) for c in combined]
     want = list(load_only)
     want[3], want[5] = 4321.0, 0.0                                           # clamped at zero like the profile
-    assert stub.posts[0][1]["load_power_forecast"] == pytest.approx([round(l - m, 1) for l, m in zip(want, micro)])
+    assert stub.posts[0][1]["load_power_forecast"] == pytest.approx(
+        [round(l + core.STANDBY_LOAD_W - m, 1) for l, m in zip(want, micro)], abs=0.11)   # plus the standby
 
 
 def test_run_plan_does_not_split_without_its_own_load_forecast(stub, tmp_path):
@@ -1061,7 +1065,8 @@ def test_run_plan_passes_the_price_scaled_stress_override(stub, tmp_path):
     _, body = stub.posts[0]
     buy, sell = body["load_cost_forecast"], body["prod_price_forecast"]
     pi = sum((b + s) / 2.0 for b, s in zip(buy, sell)) / len(buy)
-    assert body["battery_stress_cost"] == pytest.approx(round(12500.0 / core.ETA_D / 1000.0 * core.Q_PORT * pi, 5), abs=1e-6)
+    nominal = max(core.batt_power_limits(12500.0)) / 1000.0                 # the posted limits' nominal
+    assert body["battery_stress_cost"] == pytest.approx(round(nominal * core.Q_PORT * pi, 5), abs=1e-6)
     assert body["inverter_stress_cost"] == pytest.approx(round(12.0 * core.Q_BRIDGE * pi, 5), abs=1e-6)
     # empty archive -> days_since_full None -> OVERDUE (2026-09-15): no surplus
     # penalty, the pull at full strength; a pack with no balance on record needs one
@@ -2626,9 +2631,10 @@ def test_run_plan_passes_the_load_profile_and_records_its_source(stub, tmp_path)
     body = stub.posts[0][1]
     lf = body["load_power_forecast"]
     assert len(lf) == n
-    assert lf[0] == pytest.approx(0.5 * 100.0 + 0.5 * 900.0)      # 14:15 is a night-value slot
+    sb = core.STANDBY_LOAD_W                                     # the Deye's standby rides on every step
+    assert lf[0] == pytest.approx(0.5 * 100.0 + 0.5 * 900.0 + sb)  # 14:15 is a night-value slot
     for t, v in zip(core.step_times(t0, n)[1:], lf[1:]):
-        assert v == pytest.approx(3000.0 if t.hour == 12 else 100.0)
+        assert v == pytest.approx((3000.0 if t.hour == 12 else 100.0) + sb)
     doc = core.load_plan(res["archive_path"])
     assert doc["load_source"] == "profile" and doc["load_ref_days"] == 7
     assert doc["payload"]["load_power_forecast"] == lf
@@ -2869,12 +2875,13 @@ def test_run_plan_applies_the_live_knobs(stub, tmp_path):
     body = stub.posts[0][1]
     buy, sell = body["load_cost_forecast"], body["prod_price_forecast"]
     pi = sum((b + s_) / 2.0 for b, s_ in zip(buy, sell)) / len(buy)
-    assert body["battery_stress_cost"] == pytest.approx(2 * round(8359.5 / 1000.0 * core.Q_PORT * pi, 5), abs=2e-5)
+    ch, dis = core.batt_power_limits(8000.0)
+    assert body["battery_stress_cost"] == pytest.approx(2 * round(max(ch, dis) / 1000.0 * core.Q_PORT * pi, 5), abs=2e-5)
     assert body["soc_final"] == 0.6 and body["weight_battery_discharge"] == 0.02
-    # the knob is port power: charge raw, discharge / 0,957
-    assert body["battery_charge_power_max"] == 8000.0 and body["battery_discharge_power_max"] == 8359.5
+    # the knob is port power, posted as the bus limits that land the port on it
+    assert (body["battery_charge_power_max"], body["battery_discharge_power_max"]) == (ch, dis)
     assert body["battery_minimum_state_of_charge"] == 0.15 and body["battery_maximum_state_of_charge"] == 0.95
-    assert body["soc_target"] == 1.0 and body["soc_target_timestep"] == 11            # 17:00 from a 14:15 start
+    assert body["soc_target"] == 0.95 and body["soc_target_timestep"] == 11           # 17:00 from a 14:15 start; 1,0 + margin capped at soc_max
     assert body["battery_soc_deficit_threshold"] == 0.25 and body["battery_soc_deficit_cost"] == 0.02
     assert body["battery_soc_surplus_threshold"] == 0.92
     doc = core.load_plan(res["archive_path"])
@@ -2942,26 +2949,31 @@ def test_ab_payload_shifts_and_applies_the_knobs(tmp_path):
     # the legacy convention, pinned: the lists below are asserted net of the Growatt
     pay, micro, cut_ready, notes, times, kn = core._ab_payload(doc, 2, {}, date(2026, 9, 2), AMS, None, micro_in_load=True)
     assert pay["prediction_horizon"] == n - 2 and len(pay["pv_power_forecast"]) == n - 2 and len(micro) == n - 2
-    assert times[0] == t0 + timedelta(minutes=30) and cut_ready is True and notes == []
-    assert pay["load_power_forecast"][0] == pytest.approx(200.0)                        # 500 - 300, as archived
+    # a June-model archive: today's plant adds the standby to the load and says so
+    assert times[0] == t0 + timedelta(minutes=30) and cut_ready is True and "June model" in notes[0]
+    sb = core.STANDBY_LOAD_W
+    assert pay["load_power_forecast"][0] == pytest.approx(200.0 + sb)                   # 500 - 300, as archived, + standby
     ov = {"stress_scale": 2.0, "soc_final": 0.7, "soc_target": 1.0, "soc_target_at": "17:00",
           "growatt_share": 0.576, "pv_p10_mix": 0.2, "batt_power_max_w": 9000.0, "soc_min": 0.2,
           "weight_battery_discharge": 0.03, "deficit_cost": 0.02, "surplus_base": 0.01}
     pay, micro, cut_ready, notes, times, kn = core._ab_payload(doc, 0, ov, date(2026, 9, 2), AMS, None, micro_in_load=True)
-    assert pay["battery_stress_cost"] == pytest.approx(0.008) and pay["inverter_stress_cost"] == pytest.approx(0.002)
+    # a June archive: the stress is re-derived on the posted nominal, then scaled
+    ub, ui = core.stress_costs(pay["load_cost_forecast"], pay["prod_price_forecast"],
+                               p_nom_batt_kw=max(core.batt_power_limits(9000.0)) / 1000.0)
+    assert pay["battery_stress_cost"] == pytest.approx(round(ub * 2.0, 5)) and pay["inverter_stress_cost"] == pytest.approx(round(ui * 2.0, 5))
     assert pay["soc_final"] == 0.7 and pay["soc_target"] == 1.0
     assert pay["soc_target_timestep"] == core.soc_target_timestep(t0, n, date(2026, 9, 2), "17:00")
-    assert pay["battery_charge_power_max"] == 9000.0 and pay["battery_discharge_power_max"] == 9404.4
+    assert (pay["battery_charge_power_max"], pay["battery_discharge_power_max"]) == core.batt_power_limits(9000.0)
     assert pay["battery_minimum_state_of_charge"] == 0.2
     assert pay["weight_battery_discharge"] == 0.03 and pay["battery_soc_deficit_cost"] == 0.02
     assert pay["battery_soc_surplus_cost"] == pytest.approx(0.01)                         # 0,005 x 0,01 / 0,005
     # the mix pulls the total from 1000 to 900 and the must-take lane scales with it (300 x 2 for the share, x 0,9)
     assert micro[0] == pytest.approx(540.0) and pay["pv_power_forecast"][0] == pytest.approx(360.0)
-    assert pay["load_power_forecast"][0] == pytest.approx(500.0 - 540.0)
+    assert pay["load_power_forecast"][0] == pytest.approx(500.0 - 540.0 + sb)
     assert any("pv_p10_mix" in x for x in notes) and any("growatt_share" in x for x in notes)
     # perfect load foresight replaces the day's load entries
     pay, *_ = core._ab_payload(doc, 0, {"load": "actual"}, date(2026, 9, 2), AMS, [800.0] * 96, micro_in_load=True)
-    assert pay["load_power_forecast"][0] == pytest.approx(800.0 - 300.0)
+    assert pay["load_power_forecast"][0] == pytest.approx(800.0 - 300.0 + sb)
 
 
 def test_ab_payload_rebuilds_a_legacy_document_into_gross_lists_by_default(tmp_path):
@@ -2975,11 +2987,11 @@ def test_ab_payload_rebuilds_a_legacy_document_into_gross_lists_by_default(tmp_p
     pay, micro, cut_ready, notes, times, kn = core._ab_payload(doc, 0, {}, date(2026, 9, 2), AMS, None)
     assert micro[0] == 300.0 and cut_ready is True
     assert pay["pv_power_forecast"][0] == pytest.approx(1000.0)
-    assert pay["load_power_forecast"][0] == pytest.approx(500.0)
+    assert pay["load_power_forecast"][0] == pytest.approx(500.0 + core.STANDBY_LOAD_W)   # a June archive: + standby
     # the share override still moves watts between the two halves of the same total
     pay, micro, *_ = core._ab_payload(doc, 0, {"growatt_share": 0.576}, date(2026, 9, 2), AMS, None)
     assert micro[0] == pytest.approx(600.0) and pay["pv_power_forecast"][0] == pytest.approx(1000.0)
-    assert pay["load_power_forecast"][0] == pytest.approx(500.0)
+    assert pay["load_power_forecast"][0] == pytest.approx(500.0 + core.STANDBY_LOAD_W)
 
 
 def test_ab_payload_reads_a_gross_document_with_a_cut_step(tmp_path):
@@ -2991,10 +3003,10 @@ def test_ab_payload_reads_a_gross_document_with_a_cut_step(tmp_path):
     doc["payload"]["pv_power_forecast"][1] = 700.0           # the cut solve had the Growatt out of that step's PV
     pay, micro, *_ = core._ab_payload(doc, 0, {}, date(2026, 9, 2), AMS, None)
     assert pay["pv_power_forecast"][:3] == pytest.approx([1000.0, 1000.0, 1000.0])
-    assert pay["load_power_forecast"][:3] == pytest.approx([500.0, 500.0, 500.0])
+    assert pay["load_power_forecast"][:3] == pytest.approx([500.0 + core.STANDBY_LOAD_W] * 3)   # a June archive: + standby
     legacy, *_ = core._ab_payload(doc, 0, {}, date(2026, 9, 2), AMS, None, micro_in_load=True)
     assert legacy["pv_power_forecast"][:2] == pytest.approx([700.0, 700.0])
-    assert legacy["load_power_forecast"][:2] == pytest.approx([200.0, 200.0])
+    assert legacy["load_power_forecast"][:2] == pytest.approx([200.0 + core.STANDBY_LOAD_W] * 2)
 
 
 def test_ab_payload_moves_the_archived_target_with_the_shift(tmp_path):
@@ -3005,7 +3017,7 @@ def test_ab_payload_moves_the_archived_target_with_the_shift(tmp_path):
     pay, *_ = core._ab_payload(doc, 0, {}, date(2026, 9, 2), AMS, None)
     assert pay["soc_target_timestep"] == 10                       # unshifted: as archived
     pay, *_ = core._ab_payload(doc, 3, {}, date(2026, 9, 2), AMS, None)
-    assert pay["soc_target_timestep"] == 7 and pay["soc_target"] == 0.9   # three steps later, same wall-clock target
+    assert pay["soc_target_timestep"] == 7 and pay["soc_target"] == 0.91  # three steps later, same wall-clock target; + the margin (a June archive)
     pay, *_ = core._ab_payload(doc, 10, {}, date(2026, 9, 2), AMS, None)
     assert "soc_target" not in pay and "soc_target_timestep" not in pay   # the target is now at or before t0
     pay, *_ = core._ab_payload(doc, 3, {"soc_target": 0.8}, date(2026, 9, 2), AMS, None)
@@ -3888,12 +3900,12 @@ def test_apply_knobs_passes_the_mip_gap_as_a_runtime_parameter():
 
 
 def test_batt_power_limits_bound_the_port_at_the_knob():
-    """2026-09-29: the add-on bounds the port discharge at eff_dis * max and
-    the port charge at max, so the knob, which is what the pack port does,
-    goes out as knob / eff_dis and knob. Both land the port on the knob."""
+    """2026-09-29: the knob is what the pack port does. The posted limits are
+    bus powers, and through the battery block and the battery side both land
+    the port on the knob."""
     ch, dis = core.batt_power_limits(12250.0)
-    assert dis * core.ETA_D == pytest.approx(12250.0, abs=0.1)
-    assert ch == 12250.0
+    assert core.bus_to_port_w(-ch, core.ETA_C, core.ETA_D) == pytest.approx(-12250.0, abs=2.0)
+    assert core.bus_to_port_w(dis * core.ETA_D, core.ETA_C, core.ETA_D) == pytest.approx(12250.0, abs=2.0)
 
 
 # ---- sun-bonus counter -------------------------------------------------------

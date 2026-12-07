@@ -36,8 +36,9 @@ Every lane solves ONE plan at 00:00 local of day D:
 
 The LP's plant is `plant.json`: capacity, charge and discharge power, the
 inverter's AC input and output maximum (12 kW on the reference), the grid
-connection (17.250 W), the SOC band (10 % to 100 %), the DC-stage
-efficiencies (0,961 charge, 0,957 discharge).
+connection (17.250 W), the SOC band (10 % to 100 %), the measured plant
+(`inverter.eta`: battery block 0,977 charge and 0,978 discharge, bridge 0,981
+inverting and 1,000 rectifying; 0,961 / 0,957 and a 0,989 bridge before 2026-12).
 
 The solver is the EMHASS 0.18.2 library in process, wrapped so it has the
 add-on's `solve()` signature and result shape. On an archived reference plan

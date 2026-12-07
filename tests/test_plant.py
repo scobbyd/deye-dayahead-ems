@@ -10,7 +10,7 @@ from emhasscore import plant
 def test_the_core_constants_are_the_reference_plant():
     # the golden pin is built on these; a default that moves moves every plan
     assert core.CAPACITY_KWH == 48.2 and (core.SOC_MIN, core.SOC_MAX) == (0.10, 1.00)
-    assert (core.ETA_C, core.ETA_D) == (0.961, 0.957)
+    assert (core.ETA_C, core.ETA_D) == (0.977, 0.978)
     assert (core.Q_PORT, core.Q_BRIDGE) == (0.0042, 0.0005)
     assert core.DEYE_CURRENT_MAX_A == 240.0 and core.DEYE_PACK_V == 51.2 and core.DEYE_PACK_R_OHM == 0.0046
     assert core.GROWATT_SHARE == 0.288 and core.PV_P10_MIX == 0.20 and core.PV_CURTAIL_SOC_PCT == 95.0
@@ -40,7 +40,8 @@ def test_a_file_overrides_only_what_it_carries(tmp_path):
                              "entities": {"soc": "sensor.my_soc"}}))
     p = plant.load(str(f))
     assert p["battery"]["capacity_kwh"] == 10.0 and p["battery"]["current_max_a"] == 100.0
-    assert p["battery"]["eta_charge"] == 0.961                     # untouched keys keep the reference
+    assert p["battery"]["soc_min"] == 0.10                         # untouched keys keep the reference
+    assert p["inverter"]["eta"]["discharge"] == 0.978
     assert p["entities"]["soc"] == "sensor.my_soc" and p["entities"]["load"] == "sensor.inverter_load_ups_power"
     assert plant.find(str(f)) == str(f)
     assert plant.DEFAULTS["battery"]["capacity_kwh"] == 48.2      # the merge does not mutate DEFAULTS

@@ -36,8 +36,6 @@ DEFAULTS = {
         "p_nom_kw": 12.5,              # = config.json battery charge/discharge power max
         "pack_voltage_v": 51.2,        # nominal; the writer passes the measured voltage
         "current_max_a": 240.0,        # the clamp register's ceiling, and the baseline both clamps return to
-        "eta_charge": 0.961,           # = config.json battery_charge_efficiency
-        "eta_discharge": 0.957,        # = config.json battery_discharge_efficiency
         "soc_min": 0.10,               # = config.json battery_minimum_state_of_charge
         "soc_max": 1.00,               # = config.json battery_maximum_state_of_charge
         "soc_final_target": 0.50,      # horizon-end SOC handed to the LP
@@ -59,22 +57,23 @@ DEFAULTS = {
         "hold_drain_w": 66.0,
         "standby_load_w": 72.0,        # the inverter's own draw that the load register does not see: 97 W measured standby (2026-10-09) - ~25 W UPS-register over-read at idle
         "grid_charge_ac_max_w": 11300.0,   # grid-only charge ceiling at the AC side (loss map v2)
-        "eta_v2": {                    # loss map v2 linear parts (the physics_v2 knob)
-            "dc_ac": 0.981, "ac_dc": 0.990, "charge": 0.977, "discharge": 0.977,
-        },
-        # Refit 2026-12-07 (the physics_v3 knob, on top of v2): two months of dark steady
-        # minutes, 2-12 kW (an internal design note 5.10).
-        # Battery -> AC 36,6 P + 3,07 P^2 (was 37,9 + 2,6): with the bridge kept at 1,86 %
-        # the DC-DC discharge stage is 1,80 %, so discharge = 1 - 1,80 % - 0,37 % = 0,978.
-        # AC -> port 12,6 P + 3,03 P^2: v2's ac_dc 0,990 linearised the AC -> port path at
-        # 11,2 kW INCLUDING the DC-DC quadratic, and the LP prices that quadratic again
-        # through q_port, so a grid charge paid it twice (~1,5 points too much). The
-        # measured linear part (1,26 %) is already below the DC-DC charge stage that
-        # charge carries for PV (1,92 %), so the bridge has no linear loss left: 1,000.
-        # LP AC -> cells is then 2,3 % + 0,0047 P against 1,63 % + 0,0051 P measured
-        # (+0,6 points at 2 kW, +0,2 at 11 kW; v2 was +1,6 / +1,2). q_port refits to
-        # 0,00425: inside the rounding of 0,0042, unchanged.
-        "eta_v3": {
+        # THE plant etas, linear parts only (1 - a); the quadratic parts are the stress
+        # costs (q_port, q_bridge). EMHASS topology: P_batt is the DC bus, the battery
+        # block holds the Deye DC-DC stage plus the cells, the bridge only DC <-> AC.
+        # 2026-12-07 refit on two months of dark steady minutes, 2-12 kW
+        # (an internal design note 5.10 and 9):
+        #   dc_ac      0,981  bridge inverting a 1,86 % (PV -> AC 22,6 P = MPPT 0,4 % + bridge)
+        #   discharge  0,978  battery -> AC 36,6 P + 3,07 P^2 less the bridge: DC-DC 1,80 %
+        #                     + battery side 0,37 %
+        #   charge     0,977  DC-DC charge 1,92 % + battery side 0,37 % (the PV -> battery path)
+        #   ac_dc      1,000  AC -> port 12,6 P + 3,03 P^2: the linear 1,26 % is below the DC-DC
+        #                     charge stage, so the bridge keeps no linear loss. The 2026-09-30
+        #                     value 0,990 linearised the path at 11,2 kW INCLUDING the DC-DC
+        #                     quadratic that q_port prices again, so a grid charge paid it twice.
+        # LP AC -> cells 2,3 % + 0,0047 P against 1,63 % + 0,0051 P measured. Retired
+        # 2026-12-07: the June model (0,961 / 0,957 at the port, no plant keys) and the
+        # 2026-09-30 v2 set (0,981 / 0,990 / 0,977 / 0,977) with their physics_v2/v3 flags.
+        "eta": {
             "dc_ac": 0.981, "ac_dc": 1.000, "charge": 0.977, "discharge": 0.978,
         },
     },

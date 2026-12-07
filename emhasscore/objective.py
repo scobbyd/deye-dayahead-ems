@@ -32,33 +32,25 @@ GRID_CAP_W = int(PLANT["grid"]["cap_w"])      # = config.json maximum_power_from
 SOC_MIN, SOC_MAX = float(PLANT["battery"]["soc_min"]), float(PLANT["battery"]["soc_max"])   # = config.json battery min/max state of charge
 
 
-# = config.json battery_charge_efficiency / battery_discharge_efficiency. The
-# virtual pack integrates through these on every settled step (settle_slice,
-# virtual_day, ab_walk), so like CAPACITY_KWH they must track what the LP plans
-# on, or the planned and the settled lanes model a different pack. Until
-# 2026-09-07 all three carried them as signature literals. They live here, not
-# in deye.py, because batt_power_limits needs them and deye imports this module.
-ETA_C = float(PLANT["battery"]["eta_charge"])
-ETA_D = float(PLANT["battery"]["eta_discharge"])
-
-# LOSS MAP V2 (an internal design note, adoption spec
-# an internal design note). Behind the physics_v2
-# knob, posted as runtime keys every solve (the associations table carries
-# all of them; config.json is not touched). EMHASS topology: P_batt is the
-# DC BUS. The battery block (these etas) holds the Deye DC-DC stage plus the
-# cells; the bridge holds only the DC/AC conversion. Linear parts only (1 - a); the
-# quadratic parts are the stress costs (Q_PORT, Q_BRIDGE).
-ETA_DC_AC_V2 = float(PLANT["inverter"]["eta_v2"]["dc_ac"])          # bridge inverting, a 1,86 %
-ETA_AC_DC_V2 = float(PLANT["inverter"]["eta_v2"]["ac_dc"])          # bridge rectifying (AC -> port 95,1 % at 11,2 kW minus DC-DC)
-ETA_C_V2 = float(PLANT["inverter"]["eta_v2"]["charge"])              # DC-DC charge a 1,92 % + battery side 0,37 %
-ETA_D_V2 = float(PLANT["inverter"]["eta_v2"]["discharge"])              # DC-DC discharge a 1,93 % + battery side 0,37 %
-# Refit 2026-12-07 behind the physics_v3 knob (plant.py eta_v3): discharge on the
-# two-month refit, ac_dc without the DC-DC quadratic v2 counted twice.
-ETA_DC_AC_V3 = float(PLANT["inverter"]["eta_v3"]["dc_ac"])
-ETA_AC_DC_V3 = float(PLANT["inverter"]["eta_v3"]["ac_dc"])
-ETA_C_V3 = float(PLANT["inverter"]["eta_v3"]["charge"])
-ETA_D_V3 = float(PLANT["inverter"]["eta_v3"]["discharge"])
-GRID_CHARGE_AC_MAX_W = float(PLANT["inverter"]["grid_charge_ac_max_w"])   # grid-only charge: cells 10,92 kW = 11.300 x 0,990 x 0,977
+# The virtual pack integrates through ETA_C / ETA_D on every settled step
+# (settle_slice, virtual_day, ab_walk) unless the plan posted its own, so like
+# CAPACITY_KWH they must track what the LP plans on. They live here, not in
+# deye.py, because batt_power_limits needs them and deye imports this module.
+#
+# THE PLANT (plant.py inverter.eta; loss map v2 of 2026-09-30, refit 2026-12-07,
+# an internal design note). Posted as runtime keys
+# every solve (config.json is not relied on). EMHASS topology: P_batt is the DC BUS.
+# The battery block (ETA_C, ETA_D) holds the Deye DC-DC stage plus the cells; the
+# bridge holds only the DC/AC conversion. Linear parts only (1 - a); the quadratic
+# parts are the stress costs (Q_PORT, Q_BRIDGE).
+ETA_DC_AC = float(PLANT["inverter"]["eta"]["dc_ac"])     # bridge inverting, a 1,86 %
+ETA_AC_DC = float(PLANT["inverter"]["eta"]["ac_dc"])     # bridge rectifying: no linear loss left (AC -> port 1,26 %)
+ETA_C = float(PLANT["inverter"]["eta"]["charge"])        # DC-DC charge a 1,92 % + battery side 0,37 %
+ETA_D = float(PLANT["inverter"]["eta"]["discharge"])     # DC-DC discharge a 1,80 % + battery side 0,37 %
+# The June model's port etas, retired 2026-09-30 (live) / 2026-12-07 (code): kept
+# only to read a plan archived before 2026-09-30, whose payload posts no etas.
+ARCHIVED_ETAS_JUNE = (0.961, 0.957)
+GRID_CHARGE_AC_MAX_W = float(PLANT["inverter"]["grid_charge_ac_max_w"])   # grid-only charge ceiling at the AC side: cells 11,04 kW = 11.300 x 1,000 x 0,977
 HOLD_DRAIN_W = float(PLANT["inverter"].get("hold_drain_w", 0.0))   # the pack's own drain while held idle in the dark (2026-12-04: ~66 W)
 DRAIN_RESOLVE_MIN = 0.002    # a margin under 0,2 % (~1,5 h held at the floor) solves once only
 DRAIN_MARGIN_MAX = 0.03      # the floor rises by at most 3 points (~22 h held)
@@ -94,23 +86,19 @@ def bus_to_port_w(p_batt_w: float, eta_c: float, eta_d: float) -> float:
     return cells_to_port_w(p * eta_c if p < 0 else p / eta_d)
 
 
-def batt_power_limits(port_w: float, eta_d: float = ETA_D, v2: bool = False) -> tuple[float, float]:
+def batt_power_limits(port_w: float) -> tuple[float, float]:
     """The knob's pack PORT power as EMHASS's (charge_max, discharge_max).
 
     THE KNOB IS WHAT THE PORT DOES (2026-09-29). The add-on bounds the
     bus discharge at eff_dis * discharge_max and the bus charge at charge_max
-    itself (the 21:43 and 21:58 plans of 09-29).
-    v1: P_batt is read as the port: discharge through eta_d, charge raw.
-    v2: P_batt is the DC bus, the writer converts it to the port
-    (bus_to_port_w): charge_max is the bus power whose cells take
-    port(1 - A - B port); discharge_max is the cell power that gives the port."""
-    w = float(port_w)
-    if not v2:
-        return round(w, 1), round(w / float(eta_d), 1)
-    p = w / 1000.0
+    itself (the 21:43 and 21:58 plans of 09-29). P_batt is the DC bus and the
+    writer converts it to the port (bus_to_port_w): charge_max is the bus power
+    whose cells take port(1 - A - B port); discharge_max is the cell power that
+    gives the port."""
+    p = float(port_w) / 1000.0
     cells_c = p * (1.0 - BATT_SIDE_A - BATT_SIDE_B_KW * p)
     cells_d = p * (1.0 + BATT_SIDE_A + BATT_SIDE_B_KW * p)
-    return round(cells_c / ETA_C_V2 * 1000.0, 1), round(cells_d * 1000.0, 1)
+    return round(cells_c / ETA_C * 1000.0, 1), round(cells_d * 1000.0, 1)
 
 
 # Fixed horizon-end SOC (2026-09-02): soc_final = soc_init coupled the
@@ -557,13 +545,6 @@ LIVE_KNOBS = {
     "pv_p10_mix": (PV_P10_MIX, "input_number.emhass_pv_p10_mix"),
     "growatt_share": (GROWATT_SHARE, "input_number.emhass_growatt_share"),
     "rebalance_dwell_h": (REBALANCE_DWELL_H, "input_number.emhass_rebalance_dwell_h"),
-    # Loss map v2 (2026-09-30): the measured plant on the runtime payload and
-    # the writer's bus -> port conversion. 0 = the June model. Archived with
-    # every plan, so the writer compiles each step with its own plan's physics.
-    "physics_v2": (0.0, "input_boolean.emhass_physics_v2"),
-    # The 2026-12-07 refit of the v2 plant (plant.py eta_v3). Acts only with
-    # physics_v2 on; 0 keeps the v2 etas.
-    "physics_v3": (0.0, "input_boolean.emhass_physics_v3"),
     # Temperature-scheduled conservatism (spec H, 2026-09-30): above the
     # ramp start the hurdle and the battery stress scale rise per degree, up to the
     # ramp end. The input is sensor.emhass_pack_temp_used, the 1 h mean of the
@@ -611,31 +592,22 @@ def knobs(inp_knobs: dict | None) -> dict:
 
 
 def plan_etas(doc: dict | None) -> tuple[float, float]:
-    """(eta_c, eta_d) a plan was solved on: the v2 payload posts them; an
-    older plan used the June model."""
+    """(eta_c, eta_d) a plan was solved on: its payload posts them; a plan
+    archived before 2026-09-30 posted none and used the June model."""
     pay = (doc or {}).get("payload") or {}
-    return (float(pay.get("battery_charge_efficiency", ETA_C)),
-            float(pay.get("battery_discharge_efficiency", ETA_D)))
+    return (float(pay.get("battery_charge_efficiency", ARCHIVED_ETAS_JUNE[0])),
+            float(pay.get("battery_discharge_efficiency", ARCHIVED_ETAS_JUNE[1])))
 
 
-def is_v2(kn: dict | None) -> bool:
-    """A plan's physics: a missing or None flag (plans archived before
-    2026-09-30) is the June model."""
-    v = (kn or {}).get("physics_v2")
-    return bool(v) and float(v) > 0.5
-
-
-def is_v3(kn: dict | None) -> bool:
-    """The 2026-12-07 refit: only on top of v2; a missing flag is v2."""
-    v = (kn or {}).get("physics_v3")
-    return is_v2(kn) and bool(v) and float(v) > 0.5
-
-
-def v2_etas(kn: dict | None) -> tuple[float, float, float, float]:
-    """(dc_ac, ac_dc, charge, discharge) a v2 solve posts: the refit under v3."""
-    if is_v3(kn):
-        return ETA_DC_AC_V3, ETA_AC_DC_V3, ETA_C_V3, ETA_D_V3
-    return ETA_DC_AC_V2, ETA_AC_DC_V2, ETA_C_V2, ETA_D_V2
+def archived_bus_physics(doc: dict | None) -> bool:
+    """Whether an ARCHIVED plan was solved on the bus plant (standby in the
+    load, plant keys posted, SOC target margin): every plan from 2026-09-30 on
+    posts the plant keys or carries the retired physics_v2 flag."""
+    d = doc or {}
+    if "battery_charge_efficiency" in (d.get("payload") or {}):
+        return True
+    v = (d.get("knobs") or {}).get("physics_v2")
+    return v is not None and float(v) > 0.5
 
 
 def temp_latch(prev: float | None, mean: float | None, band: float) -> float | None:
@@ -681,8 +653,8 @@ def soc_target_timestep(t0: datetime, n: int, day: date, at: str) -> int | None:
 
 
 # Spec F: +1 pp on the SOC target so the helper means "at least"; only the
-# calibration error is left under v2.
-SOC_TARGET_MARGIN_V2 = 0.01
+# calibration error is left with the measured plant.
+SOC_TARGET_MARGIN = 0.01
 
 
 # THE SOLVER'S OPTIMALITY GAP RIDES ON EVERY SOLVE (2026-09-26). The add-on's
@@ -699,11 +671,9 @@ LP_MIP_REL_GAP = 0.001
 
 
 def soc_target_level(level: float, kn: dict) -> float:
-    """The SOC target a plan posts for a helper value: v1 as is, v2 with the
-    margin, capped at soc_max."""
-    if is_v2(kn):
-        return min(level + SOC_TARGET_MARGIN_V2, float(kn["soc_max"]))
-    return level
+    """The SOC target a plan posts for a helper value: with the margin, capped
+    at soc_max."""
+    return min(level + SOC_TARGET_MARGIN, float(kn["soc_max"]))
 
 
 def apply_knobs(payload: dict, kn: dict, t0: datetime, n: int, day: date) -> dict:
@@ -711,7 +681,6 @@ def apply_knobs(payload: dict, kn: dict, t0: datetime, n: int, day: date) -> dic
     scaled in place (they are price-scaled per solve upstream); the SOC target
     lands only when its time is ahead inside the horizon on `day`."""
     payload["lp_solver_mip_rel_gap"] = LP_MIP_REL_GAP
-    v2 = is_v2(kn)
     weight, scale_b, scale_i = conservatism(kn)
     for key, knob, scale in (("battery_stress_cost", "battery_stress_ct", scale_b),
                              ("inverter_stress_cost", "inverter_stress_ct", scale_i)):
@@ -738,19 +707,13 @@ PLANT_KEYS = ("inverter_efficiency_dc_ac", "inverter_efficiency_ac_dc", "battery
 
 
 def apply_plant(payload: dict, kn: dict) -> dict:
-    """Post the physics layer of `kn` on a payload: the power limits from the
-    knob, and under v2 the measured plant keys (the v1 payload carries none,
-    so they are removed). One place for the live solve and the A/B tester."""
-    v2 = is_v2(kn)
+    """Post the physics layer on a payload: the power limits from the knob and
+    the measured plant keys. One place for the live solve and the A/B tester."""
     payload["battery_charge_power_max"], payload["battery_discharge_power_max"] = \
-        batt_power_limits(kn["batt_power_max_w"], v2=v2)
-    for k in PLANT_KEYS:
-        payload.pop(k, None)
-    if v2:
-        dc_ac, ac_dc, eta_c, eta_d = v2_etas(kn)
-        payload.update(inverter_efficiency_dc_ac=dc_ac, inverter_efficiency_ac_dc=ac_dc,
-                       battery_charge_efficiency=eta_c, battery_discharge_efficiency=eta_d,
-                       inverter_ac_input_max=GRID_CHARGE_AC_MAX_W)
+        batt_power_limits(kn["batt_power_max_w"])
+    payload.update(inverter_efficiency_dc_ac=ETA_DC_AC, inverter_efficiency_ac_dc=ETA_AC_DC,
+                   battery_charge_efficiency=ETA_C, battery_discharge_efficiency=ETA_D,
+                   inverter_ac_input_max=GRID_CHARGE_AC_MAX_W)
     return payload
 
 

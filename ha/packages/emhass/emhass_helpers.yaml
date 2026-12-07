@@ -43,14 +43,6 @@ input_boolean:
   # Loss map v2 (an internal design note): the
   # measured plant on every solve and the writer's bus -> port conversion.
   # Off = the June model. One toggle is the switch and the rollback.
-  emhass_physics_v2:
-    name: EMHASS physics v2 (loss map)
-    icon: mdi:battery-sync
-  # The 2026-12-07 refit on top of v2 (plant.py eta_v3): discharge 0,978,
-  # grid-charge ac_dc 1,000. Acts only with physics v2 on.
-  emhass_physics_v3:
-    name: EMHASS physics v3 (2026-12 refit)
-    icon: mdi:battery-sync-outline
   # Dashboard-only: the four "[+]" expanders of the EMS tuning section at the
   # bottom of the Shadow EMS tab (same affordance as dash_ems_advanced on the
   # Energy tab). State is cosmetic; no automation reads them.

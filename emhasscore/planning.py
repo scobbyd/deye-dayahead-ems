@@ -15,7 +15,6 @@ from .objective import (
     cut_payload,
     lp_lists,
     cut_thresholds,
-    is_v2,
     knobs,
     plan_cost,
     rebalance_schedule,
@@ -170,7 +169,7 @@ def _plan_series(inp: dict, t0: datetime, n: int, tz: str, kn: dict, out: dict,
             if v is not None:
                 load_w[k], hits = round(max(float(v), 0.0), 1), hits + 1
         out["load_exact_steps"] = hits
-    if load_w and is_v2(kn):
+    if load_w:
         # The Deye's own draw is not in the UPS-load register (loss map v2).
         load_w = [round(l + STANDBY_LOAD_W, 1) for l in load_w]
     # THE GROWATT SPLIT. The ESE site decides which part of the planner's total
@@ -219,7 +218,7 @@ def _plan_payload(inp: dict, t0: datetime, n: int, now: datetime, tz: str, soc: 
     payload = build_payload(t0, n, soc, float(kn["soc_final"]), pv_lp, solver_buy(buy, sell), sell)
     if load_lp:
         payload["load_power_forecast"] = load_lp
-    ch_max, dis_max = batt_power_limits(kn["batt_power_max_w"], v2=is_v2(kn))
+    ch_max, dis_max = batt_power_limits(kn["batt_power_max_w"])
     payload["battery_stress_cost"], payload["inverter_stress_cost"] = \
         stress_costs(buy, sell, p_nom_batt_kw=max(ch_max, dis_max) / 1000.0)
     # The settled clock when the caller keeps one (inp["rebalance"], see
@@ -329,9 +328,9 @@ def _archive_doc(t0: datetime, n: int, tz: str, soc: float, kn: dict, tf: dict,
             # is what the planner was FED (the mix, gross); these are what Solcast SAID.
             "pv_p50_w": s["p50_w"], "pv_p10_w": s["p10_w"], "pv_p10_mix": s["mix"],
             "knobs": kn,
-            # the standby the load carries (v2), so an A/B flip back to v1
-            # takes out what this solve added (2026-10-09: 90 -> 72 W)
-            "standby_load_w": STANDBY_LOAD_W if is_v2(kn) else None,
+            # the standby the load carries (2026-10-09: 90 -> 72 W), so a
+            # re-solve under another standby takes out what this solve added
+            "standby_load_w": STANDBY_LOAD_W,
             "aux_cut": sol["aux"], "micro_cut": sol["micro_cut"],
             "prices_predicted": out["prices_predicted"], "optim_status": out["optim_status"],
             "cost_eur": out["cost_eur"],

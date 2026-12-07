@@ -136,3 +136,42 @@ def test_one_quarter_at_full_releases_the_latch_and_the_clock_reads_from_it():
     assert abs(rb.days_since(st, later) - (2 - 17 / 24)) < 1e-9
     assert rb.latch(st, later)["latch_since"] is None                     # and it does not re-latch
     assert rb.published(st, later)["phase"] == "fresh"
+
+
+def test_the_full_flip_counts_its_quarter_when_the_soc_mean_misses():
+    # 2026-12-07: the flip at 05:51 while the SOC means stayed under 99,5 %
+    st = rb.update(None, T0, _volts(0, 0), 96, TOP)
+    flip = T0 + timedelta(hours=5, minutes=50, seconds=53)
+    st = rb.mark_flip(st, flip.isoformat(), now=T0 + timedelta(hours=7))
+    assert st["runs"] == [[_q(23).isoformat(), _q(24).isoformat()]]
+    assert rb.days_since(st, _q(24) + timedelta(days=1)) == 1.0 + 0.25 / 24
+    assert rb.mark_flip(st, flip, now=T0 + timedelta(hours=7)) == st      # every tick sees the same anchor
+
+
+def test_a_flip_inside_a_stretch_adds_nothing_and_overlaps_never_count_twice():
+    st = rb.update(None, T0, _volts(22, 26), 96, TOP)                       # 05:30 to 06:30 at full
+    assert rb.mark_flip(st, T0 + timedelta(hours=5, minutes=50))["runs"] == st["runs"]
+    # the flip first, then the series settles a stretch that starts before it: one stretch
+    st = rb.mark_flip(None, T0 + timedelta(hours=5, minutes=50))
+    st = rb.update(st, T0, _volts(22, 26), 96, TOP)
+    assert st["runs"] == [[_q(22).isoformat(), _q(26).isoformat()]] and rb.top_hours(st) == 1.0
+
+
+def test_the_stretch_after_a_flip_grows_without_double_counting():
+    st = rb.mark_flip(None, T0 + timedelta(hours=5, minutes=50))           # quarter 05:45-06:00
+    st = rb.update(st, T0, _volts(24, 26), 26, TOP)                         # 06:00-06:30 at full
+    st = rb.update(st, T0, _volts(24, 28), 28, TOP)                         # on to 07:00
+    assert rb.top_hours(st) == 1.25
+
+
+def test_an_old_flip_or_none_changes_nothing():
+    old = T0 - timedelta(days=40)
+    assert rb.mark_flip(None, old, now=T0)["runs"] == []
+    assert rb.mark_flip(None, None, now=T0)["runs"] == []
+
+
+def test_the_step_takes_the_flip(tmp_path):
+    p = str(tmp_path / "rebalance.json")
+    st = rb.rebalance_step(p, None, None, 0, TOP, now=T0 + timedelta(hours=7),
+                           flip=(T0 + timedelta(hours=5, minutes=50)).isoformat())
+    assert st["runs"] == [[_q(23).isoformat(), _q(24).isoformat()]] and st["latch_since"] is None

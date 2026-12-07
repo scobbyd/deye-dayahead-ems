@@ -626,10 +626,14 @@ def _plan_day(dry_run=False):
     # quarter at or above REBALANCE_FULL_LEVEL is time at full, and the clock is
     # the age of the newest REBALANCE_BUDGET_H (one quarter) of it, so reaching
     # 100 % resets it (2026-10-10; the bank voltage 2026-10-03..10-10).
+    # The BMS full flip counts its own quarter as full (2026-12-07): the
+    # counter's anchor attribute is the instant of the last flip.
     # No state on record reads as overdue.
+    flip = _attr(ENTITIES["full_flip"], "anchor") if ENTITIES.get("full_flip") else None
     inp["rebalance"] = task.executor(core.rebalance_step, REBALANCE, (settled or {}).get("slice_start"),
                                      act.get("soc_pct"), int((settled or {}).get("n_past") or 0),
-                                     core.REBALANCE_FULL_LEVEL * 100.0, inp["knobs"].get("rebalance_dwell_h"), now)
+                                     core.REBALANCE_FULL_LEVEL * 100.0, inp["knobs"].get("rebalance_dwell_h"), now,
+                                     flip)
     _publish_rebalance(inp["rebalance"], now)
     # The running day's hours for the period charts (2026-09-17): the settled
     # slice's past steps, written to the hourly sidecar and imported now, so

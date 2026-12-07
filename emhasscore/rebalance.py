@@ -41,6 +41,14 @@ now flag full at the same top and the inverter SOC reaches 100; the BMS then
 ends the charge and the bank relaxes, so voltage time measured nothing the BMS
 acts on. All the site keeps is the pull to 100 % at least once in two weeks.
 
+Since 2026-12-07 the BMS full flip itself counts too (`mark_flip`):
+the quarter that holds the flip is time at full, whatever the SOC series
+says. The live SOC is the own coulomb counter (sensor.battery_soc), which
+holds at 98 % until the flip and then shows 100 %, but a 15-minute mean can
+stay under 99,5 % when the flip lands late in a quarter or the plan
+discharges right after it. 2026-12-07 05:51 the clock missed a full that way
+(the counter then cut every anchor back to 98 %).
+
 The state is a small dict the caller persists (the wrapper in
 /config/emhass/rebalance.json, the replay walk in its state.json):
   runs       [[start, end], ...] the counted stretches inside the lookback, oldest first
@@ -123,8 +131,45 @@ def update(state: dict | None, slice_start: str | datetime, series: list, n_past
                 runs.append([run_start, run_end])
     if seen is not None:
         runs = [r for r in runs if r[1] > seen - timedelta(days=float(lookback_d))]
+    runs = _merge(runs)
     return {"runs": [[_iso(a), _iso(b)] for a, b in runs], "run_start": _iso(run_start),
             "run_end": _iso(run_end), "seen": _iso(seen), "latch_since": st["latch_since"], "released": st["released"]}
+
+
+def _merge(runs: list) -> list:
+    """The stretches in time order, overlapping ones joined. A flip quarter
+    (mark_flip) can lie inside or under a stretch the SOC series builds
+    later; joined, no time counts twice. Stretches that only touch stay apart,
+    so the stretch in progress keeps its start (update grows runs[-1])."""
+    out = []
+    for a, b in sorted(runs, key=lambda r: (r[0], r[1])):
+        if out and a < out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def mark_flip(state: dict | None, at, now: datetime | None = None,
+              lookback_d: float = REBALANCE_LOOKBACK_D, step_min: int = STEP_MIN) -> dict:
+    """Count the quarter that holds the BMS full flip `at` (datetime or ISO)
+    as time at full. Idempotent: a quarter a stretch already covers adds
+    nothing. A flip older than the lookback (from `now`) or None changes
+    nothing."""
+    st = load_state(state)
+    t = at if isinstance(at, datetime) or at is None else _parse(str(at))
+    if t is None:
+        return st
+    if now is not None and t < now - timedelta(days=float(lookback_d)):
+        return st
+    step = timedelta(minutes=step_min)
+    q0 = t - timedelta(minutes=t.minute % step_min, seconds=t.second, microseconds=t.microsecond)
+    q1 = q0 + step
+    runs = [[_parse(a), _parse(b)] for a, b in st["runs"]]
+    if any(a <= q0 and q1 <= b for a, b in runs):
+        return st
+    st["runs"] = [[_iso(a), _iso(b)] for a, b in _merge(runs + [[q0, q1]])]
+    return st
 
 
 def budget_start(state: dict | None, budget_h: float = REBALANCE_BUDGET_H) -> datetime | None:
@@ -229,11 +274,12 @@ def published(state: dict | None, now: datetime, budget_h: float = REBALANCE_BUD
 
 
 def rebalance_step(path: str, slice_start, series: list | None, n_past: int, level: float,
-                   dwell_h: float | None = None, now=None) -> dict:
+                   dwell_h: float | None = None, now=None, flip=None) -> dict:
     """The wrapper's one call per tick for the rebalancing clock: load the
     state file, fold today's settled quarters of `series` (the SOC's 15-minute
     means live since 2026-10-10) into it at `level`, save, return the state for
-    inp["rebalance"]. With `now` the pull latch steps too (`latch`). A missing
+    inp["rebalance"]. `flip` (the last BMS full flip, datetime or ISO) counts
+    its quarter as full (`mark_flip`). With `now` the pull latch steps too (`latch`). A missing
     or unreadable file starts empty, which the schedule reads as overdue."""
     state = None
     try:
@@ -246,6 +292,8 @@ def rebalance_step(path: str, slice_start, series: list | None, n_past: int, lev
                        dwell_h=float(dwell_h) if dwell_h is not None else REBALANCE_DWELL_H)
     else:
         state = load_state(state)
+    if flip:
+        state = mark_flip(state, flip, now)
     if now is not None:
         state = latch(state, now)
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)

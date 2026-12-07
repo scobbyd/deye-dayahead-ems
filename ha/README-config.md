@@ -24,12 +24,12 @@ lives](../README.md#where-each-knob-lives)).
 |---|---|---|---|
 | `battery_nominal_energy_capacity` | 48200 | pack capacity, Wh | `battery.capacity_kwh` x 1000 |
 | `battery_charge_power_max`, `battery_discharge_power_max` | 12500 | pack power limit, W each way | `battery.p_nom_kw` x 1000 |
-| `battery_charge_efficiency`, `battery_discharge_efficiency` | 0.977, 0.978 | battery block (DC-DC stage + cells); every solve posts them | `inverter.eta.charge`, `inverter.eta.discharge` |
+| `battery_charge_efficiency`, `battery_discharge_efficiency` | 0.961, 0.957 | the add-on's base values; every solve posts the plant's battery block over them | `inverter.eta.charge`, `inverter.eta.discharge` (posted) |
 | `battery_minimum_state_of_charge`, `battery_maximum_state_of_charge` | 0.1, 1.0 | SOC band | `battery.soc_min`, `battery.soc_max` |
 | `battery_target_state_of_charge` | 0.5 | horizon-end SOC fallback | `battery.soc_final_target` |
 | `inverter_ac_output_max` | 12000 | the hybrid's DC-AC bridge, W | `inverter.p_nom_kw` x 1000 |
-| `inverter_ac_input_max` | 11300 | the grid-only charge ceiling at the AC side, W; every solve posts it | `inverter.grid_charge_ac_max_w` |
-| `inverter_efficiency_dc_ac`, `inverter_efficiency_ac_dc` | 0.981, 1.0 | bridge efficiency, inverting and rectifying; every solve posts them | `inverter.eta.dc_ac`, `inverter.eta.ac_dc` |
+| `inverter_ac_input_max` | 12000 | base value; every solve posts the grid-only charge ceiling at the AC side over it | `inverter.grid_charge_ac_max_w` (posted) |
+| `inverter_efficiency_dc_ac`, `inverter_efficiency_ac_dc` | 0.989 | base values; every solve posts the plant's bridge over them | `inverter.eta.dc_ac`, `inverter.eta.ac_dc` (posted) |
 | `maximum_power_from_grid`, `maximum_power_to_grid` | 17250 | grid connection, W each way | `grid.cap_w` |
 | `pv_module_model`, `pv_inverter_model` | two CSUN295 / Fronius Primo entries | pvlib SAM database names, one per string | none (fallback only) |
 | `surface_tilt`, `surface_azimuth` | [34, 39], [109, 288] | string geometry, one per string | `pv.strings.*.tilt`, `.azimuth` |

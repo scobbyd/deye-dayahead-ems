@@ -166,6 +166,10 @@ DEFAULTS = {
         # one's, clamped 0-100 (sensor.battery_soc exists from 2026-12-04 18:58; the
         # counter it reads from 2026-12-03 14:43). Leave it out to read "soc" alone.
         "soc_fill": "sensor.battery_soc_counted",
+        # the BMS full flip: attribute "anchor" of this entity is the instant all three
+        # packs last flipped to 100 %; the rebalancing clock counts its quarter as full
+        # (2026-12-07). Leave it out to count the SOC series alone.
+        "full_flip": "sensor.battery_soc_counted",
         "soc": "sensor.battery_soc",                                    # % pack state of charge: the own coulomb counter on 945 Ah since 2026-12-04 (was the BMS SOC, sensor.inverter_battery)
         "micro": "sensor.inverter_microinverter_power",                 # W, the must-take half; a 0 W sensor when you have none
         "export_switch": "switch.inverter_export_surplus",              # the inverter's export-surplus switch

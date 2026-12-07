@@ -108,6 +108,28 @@ def _grid_w(imp: list, exp: list) -> list[float]:
     return [round((imp[i] - exp[i]) * 1000.0, 1) for i in range(len(imp))]
 
 
+def fill_stat_gaps(stats: dict | None, primary: str, fill: str | None,
+                   lo: float = 0.0, hi: float = 100.0) -> dict | None:
+    """The recorder's statistics with `primary` completed from `fill`: every
+    bucket start `fill` has and `primary` lacks is added, its mean / min / max
+    clamped to [lo, hi]; `fill` itself is dropped. The SOC history reads the
+    counted SOC where the EMS SOC entity has no statistic (2026-12-04: it
+    exists from 18:58 only, so the day's past fell back to the virtual pack)."""
+    if not stats or not fill or fill not in stats:
+        return stats
+    out = {k: v for k, v in stats.items() if k != fill}
+    have = {r.get("start") for r in (out.get(primary) or [])}
+    add = []
+    for r in stats.get(fill) or []:
+        if r.get("start") in have:
+            continue
+        add.append({k: (min(max(float(v), lo), hi) if k in ("mean", "min", "max") and v is not None else v)
+                    for k, v in r.items()})
+    if add:
+        out[primary] = sorted(list(out.get(primary) or []) + add, key=lambda r: r.get("start"))
+    return out
+
+
 def day_actuals(day: date, tz: str, stats: dict | None, entities: dict,
                 gap_upto: int | None = None) -> tuple[dict, list]:
     """The day's measured series as W per 15-minute step, from the recorder's

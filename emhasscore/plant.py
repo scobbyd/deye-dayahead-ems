@@ -51,10 +51,31 @@ DEFAULTS = {
         "eta_bridge": 0.989,           # measured DC<->AC bridge efficiency
         "q_port_kw_per_kw2": 0.0042,   # quadratic loss on the battery port (stress pricing)
         "q_bridge_kw_per_kw2": 0.0005, # quadratic loss on the AC bridge (stress pricing)
+        # What the pack still gives while the TOU hold keeps it idle (prog 6 SOC 100, grid charge
+        # off) and no sun reaches the DC bus: the Deye runs itself from the battery, 1,23-1,41 A
+        # at 50,9 V held 2026-12-04 19:07-23:46 = ~66 W, 0,14 %/h of 48,2 kWh. The LP cannot carry
+        # a drain on the pack, so the planner raises its floor by what the plan would lose
+        # (objective.drain_margin); 0 turns that off.
+        "hold_drain_w": 66.0,
         "standby_load_w": 72.0,        # the inverter's own draw that the load register does not see: 97 W measured standby (2026-10-09) - ~25 W UPS-register over-read at idle
         "grid_charge_ac_max_w": 11300.0,   # grid-only charge ceiling at the AC side (loss map v2)
         "eta_v2": {                    # loss map v2 linear parts (the physics_v2 knob)
             "dc_ac": 0.981, "ac_dc": 0.990, "charge": 0.977, "discharge": 0.977,
+        },
+        # Refit 2026-12-07 (the physics_v3 knob, on top of v2): two months of dark steady
+        # minutes, 2-12 kW (an internal design note 5.10).
+        # Battery -> AC 36,6 P + 3,07 P^2 (was 37,9 + 2,6): with the bridge kept at 1,86 %
+        # the DC-DC discharge stage is 1,80 %, so discharge = 1 - 1,80 % - 0,37 % = 0,978.
+        # AC -> port 12,6 P + 3,03 P^2: v2's ac_dc 0,990 linearised the AC -> port path at
+        # 11,2 kW INCLUDING the DC-DC quadratic, and the LP prices that quadratic again
+        # through q_port, so a grid charge paid it twice (~1,5 points too much). The
+        # measured linear part (1,26 %) is already below the DC-DC charge stage that
+        # charge carries for PV (1,92 %), so the bridge has no linear loss left: 1,000.
+        # LP AC -> cells is then 2,3 % + 0,0047 P against 1,63 % + 0,0051 P measured
+        # (+0,6 points at 2 kW, +0,2 at 11 kW; v2 was +1,6 / +1,2). q_port refits to
+        # 0,00425: inside the rounding of 0,0042, unchanged.
+        "eta_v3": {
+            "dc_ac": 0.981, "ac_dc": 1.000, "charge": 0.977, "discharge": 0.978,
         },
     },
     "registers": {
@@ -142,14 +163,19 @@ DEFAULTS = {
         "batt_power": "sensor.inverter_battery_power",                  # W at the DC port, + = discharge
         "batt_voltage": "sensor.inverter_battery_voltage",              # V at the DC port
         "batt_current": "sensor.inverter_battery_current",              # A, + = discharge
-        "soc": "sensor.inverter_battery",                               # % pack state of charge
+        # the SOC history's fill: a 5-minute bucket "soc" has no statistic for takes this
+        # one's, clamped 0-100 (sensor.battery_soc exists from 2026-12-04 18:58; the
+        # counter it reads from 2026-12-03 14:43). Leave it out to read "soc" alone.
+        "soc_fill": "sensor.battery_soc_counted",
+        "soc": "sensor.battery_soc",                                    # % pack state of charge: the own coulomb counter on 945 Ah since 2026-12-04 (was the BMS SOC, sensor.inverter_battery)
         "micro": "sensor.inverter_microinverter_power",                 # W, the must-take half; a 0 W sensor when you have none
         "export_switch": "switch.inverter_export_surplus",              # the inverter's export-surplus switch
         "curtailed": "sensor.pv_curtailment_active",                    # 0/1, created by emhass_curtailment.yaml
         "solcast_today": "sensor.solcast_pv_forecast_forecast_today",   # Solcast integration, attribute detailedForecast
         "solcast_tomorrow": "sensor.solcast_pv_forecast_forecast_tomorrow",
         "solcast_day3": "sensor.solcast_pv_forecast_forecast_day_3",
-        "epex": "sensor.epex_predictor_nl",                             # EpexPredictor integration, attribute forecast
+        "epex": "sensor.epex_predictor_nl_eex",                         # price forecast, attribute forecast: EpexPredictor at the EEX level (packages/energy/epex_eex_level.yaml)
+        "epex_raw": "sensor.epex_predictor_nl",                         # fallback when "epex" holds no forecast: EpexPredictor as issued
         "nordpool_entry": "01XXXXXXXXXXXXXXXXXXXXXXXX",                 # your Nord Pool config entry id
         "nordpool_area": "NL",                                          # the key of the price list that action returns
         "notify": "notify.notify",                                      # where the writer's alerts go

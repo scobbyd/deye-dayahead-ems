@@ -42,11 +42,11 @@ template:
         state_class: measurement
         icon: mdi:solar-panel-large
         availability: >
-          {{ has_value('sensor.inverter_battery')
+          {{ has_value('sensor.battery_soc')
              and states('switch.inverter_export_surplus') in ['on', 'off'] }}
         state: >
-          {{ 1 if (states('sensor.inverter_battery') | float(0) > 95
+          {{ 1 if (states('sensor.battery_soc') | float(0) > 95
                    and is_state('switch.inverter_export_surplus', 'off')) else 0 }}
         attributes:
-          soc_pct: "{{ states('sensor.inverter_battery') | float(0) }}"
+          soc_pct: "{{ states('sensor.battery_soc') | float(0) }}"
           export_surplus: "{{ states('switch.inverter_export_surplus') }}"

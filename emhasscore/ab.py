@@ -19,6 +19,7 @@ from .objective import (
     micro_netted,
     cut_thresholds,
     is_v2,
+    is_v3,
     apply_plant,
     conservatism,
     knobs,
@@ -207,6 +208,11 @@ def _ab_payload(doc: dict, shift: int, overrides: dict, day: date, tz: str, load
                                       else t - SOC_TARGET_MARGIN_V2, 4)
         notes.append("physics_v2 " + ("on" if now_v2 else "off") + ": plant keys, limits, standby load and SOC "
                      "target margin follow the flag")
+    elif now_v2 and is_v3(kn) != is_v3(archived):
+        # The 2026-12-07 refit changes the plant keys only (etas); the standby
+        # load, limits and SOC target margin stay those of v2.
+        apply_plant(pay, kn)
+        notes.append("physics_v3 " + ("on" if is_v3(kn) else "off") + ": the v2 plant keys follow the 2026-12-07 refit")
     ramp_keys = ("temp_ramp_start_c", "temp_ramp_end_c", "temp_hurdle_slope", "temp_stress_slope", "pack_temp_used")
     cons_now, cons_was = conservatism(kn), conservatism(knobs(archived))
     if "stress_scale" in overrides or any(k in overrides for k in ramp_keys):

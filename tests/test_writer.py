@@ -160,6 +160,24 @@ def test_step_in_force_reads_the_plans_own_physics(tmp_path):
     assert core.step_in_force(arch2, now)["physics_v2"] is True
 
 
+def test_step_in_force_carries_the_plans_own_bus_etas(tmp_path):
+    # physics v3 (2026-12-07) posts eta_d 0,978: the writer converts the bus
+    # with the etas the plan was solved on, the v2 constants when none were posted
+    t0 = local(2026, 12, 7, 1, 15)
+    plan_ts = local(2026, 12, 7, 1, 13)
+    doc = dict(_doc(plan_ts, t0, 8, ["grid_charge"]), knobs={"physics_v2": 1.0, "physics_v3": 1.0},
+               payload={"battery_charge_efficiency": 0.977, "battery_discharge_efficiency": 0.978})
+    core.write_plan_archive(str(tmp_path / "a"), plan_ts, doc)
+    now = local(2026, 12, 7, 1, 20)
+    assert core.step_in_force(str(tmp_path / "a"), now)["etas"] == (0.977, 0.978)
+    core.write_plan_archive(str(tmp_path / "b"), plan_ts, dict(doc, payload={}))
+    assert core.step_in_force(str(tmp_path / "b"), now)["etas"] == (core.ETA_C_V2, core.ETA_D_V2)
+    st = dict(core.step_in_force(str(tmp_path / "a"), now))
+    v3, _ = core.compile_step(st, 54.0, margin=False)
+    v2, _ = core.compile_step(dict(st, etas=(core.ETA_C_V2, core.ETA_D_V2)), 54.0, margin=False)
+    assert v3 == v2                                                   # charge eta unchanged: a grid charge compiles the same
+
+
 def test_writer_fields_are_the_baseline_minus_the_never_written_ones():
     assert set(core.WRITER_FIELDS) | set(core.WRITER_NEVER) == set(core.DEYE_BASELINE)
     assert not set(core.WRITER_FIELDS) & set(core.WRITER_NEVER)

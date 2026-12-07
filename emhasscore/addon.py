@@ -4,16 +4,32 @@ from __future__ import annotations
 
 import time as _time
 import json
+import os
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 from .grid import _parse_ts
 
+# EMHASS >= 0.18.10 answers 401 to every API call without "Authorization: Bearer <token>" (/healthz excepted).
+# The token is the add-on option emhass_api_token; the same string sits in this file on the VM (gitignored
+# /config/emhass/, inside HA backups). No file or an empty file: no header, which an add-on before 0.18.10 accepts.
+EMHASS_TOKEN_FILE = os.environ.get("EMHASS_API_TOKEN_FILE", "/config/emhass/api_token")
+
+
+def emhass_auth_headers() -> dict:
+    """The Bearer header from EMHASS_TOKEN_FILE, read on every call so a new token needs no reload."""
+    try:
+        with open(EMHASS_TOKEN_FILE) as f:
+            tok = f.read().strip()
+    except OSError:
+        return {}
+    return {"Authorization": f"Bearer {tok}"} if tok else {}
+
 
 def emhass_post(base_url: str, action: str, payload: dict, timeout: int = 180) -> tuple[int, str]:
     req = urllib.request.Request(f"{base_url}/action/{action}", data=json.dumps(payload).encode(),
-                                 headers={"Content-Type": "application/json"}, method="POST")
+                                 headers={"Content-Type": "application/json", **emhass_auth_headers()}, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
@@ -25,7 +41,8 @@ def emhass_post(base_url: str, action: str, payload: dict, timeout: int = 180) -
 
 def emhass_get(base_url: str, path: str, timeout: int = 30) -> tuple[int, object]:
     try:
-        with urllib.request.urlopen(f"{base_url}{path}", timeout=timeout) as r:
+        req = urllib.request.Request(f"{base_url}{path}", headers=emhass_auth_headers())
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             status, body = r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         status, body = e.code, e.read().decode("utf-8", "replace")

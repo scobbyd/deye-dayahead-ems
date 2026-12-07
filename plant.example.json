@@ -28,7 +28,8 @@
     "q_bridge_kw_per_kw2": 0.0005,
     "standby_load_w": 90.0,
     "grid_charge_ac_max_w": 11300.0,
-    "eta_v2": {"dc_ac": 0.981, "ac_dc": 0.990, "charge": 0.977, "discharge": 0.977}
+    "eta_v2": {"dc_ac": 0.981, "ac_dc": 0.990, "charge": 0.977, "discharge": 0.977},
+    "eta_v3": {"dc_ac": 0.981, "ac_dc": 1.000, "charge": 0.977, "discharge": 0.978}
   },
   "registers": {
     "discharge_short_slope": 0.030,

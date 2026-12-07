@@ -612,6 +612,11 @@ def deye_response(cmd: dict, main_pot_w: float, micro_w: float, load_w: float, s
     # Zero Export To Load, an Export First sale of 5 kW stopped within 15 s).
     # The charge and the strings follow the mode's own rules, so the charge
     # clamp decides what the sun puts in (F1, the hold by day, not measured).
+    # The Deye compares program 6 SOC with the BMS SOC; `soc` here is the
+    # counted SOC since 2026-12-04 (plant "soc" = sensor.battery_soc). The
+    # writer only writes the sentinels 100 and 5, so this holds on either
+    # scale, except between 4 and 5 % counted, where the real Deye still
+    # discharges (BMS ~10 %) and the writer's 4 % kill takes over.
     hold = not cmd.get("battery_grid_charging") and gc_target >= float(soc)
     if cmd.get("battery_grid_charging") and gc_target > float(soc):
         # The switch and the current are permission and cap; the TOU target

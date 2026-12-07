@@ -32,6 +32,15 @@ from .plant import PLANT
 WRITER_STALE_MIN = 60.0
 
 
+def _plan_bus_etas(doc: dict) -> tuple[float, float]:
+    """(eta_c, eta_d) the plan's own v2 solve posted (v3 refits eta_d), so the
+    writer turns the bus into the port with the physics the plan was solved
+    on. A payload without them keeps the v2 constants."""
+    pay = doc.get("payload") or {}
+    return (float(pay.get("battery_charge_efficiency", ETA_C_V2)),
+            float(pay.get("battery_discharge_efficiency", ETA_D_V2)))
+
+
 def step_in_force(archive_dir: str, now: datetime, stale_min: float = WRITER_STALE_MIN) -> dict | None:
     """The row at `now` and the row after it, from the newest organic plan whose
     horizon covers `now`, or None when no plan does. Replays and failed solves
@@ -53,6 +62,7 @@ def step_in_force(archive_dir: str, now: datetime, stale_min: float = WRITER_STA
                 "next_micro_cut": bool(cuts[i + 1]) if i + 1 < len(cuts) else False,
                 "rows": rows, "cuts": [bool(cuts[j]) if j < len(cuts) else False for j in range(n)],
                 "physics_v2": is_v2(doc.get("knobs")),
+                "etas": _plan_bus_etas(doc),
                 "p_max_w": _as_float((doc.get("knobs") or {}).get("batt_power_max_w")),
                 "stale": age > timedelta(minutes=float(stale_min))}
     return None
@@ -320,7 +330,7 @@ def compile_step(step: dict, pack_v: float | None, margin: bool = True,
             # that puts the PLANNED cell power through the cells, so the SOC
             # follows the plan and the quadratic loss lands on the grid, where
             # the stress cost already prices it.
-            p_batt = bus_to_port_w(p_batt, ETA_C_V2, ETA_D_V2)
+            p_batt = bus_to_port_w(p_batt, *(step.get("etas") or (ETA_C_V2, ETA_D_V2)))
         v_row = loaded_voltage(v_oc, p_batt) if v_oc is not None else v
         cmd = deye_command(float(row["P_grid"]), p_batt, v_row, micro_cut=bool(cut),
                            pv_curtail_w=float(row.get("P_PV_curtailment") or 0.0),

@@ -82,6 +82,7 @@ ACTUAL_BATT = ENTITIES["batt_power"]                    # W at the DC port, + = 
 ACTUAL_CURTAIL = ENTITIES["curtailed"]                  # 0/1; a 15-min mean is the fraction
 ACTUAL_MICRO = ENTITIES["micro"]             # W, the must-take half (never curtailed)
 ACTUAL_SOC = ENTITIES["soc"]                           # % pack state of charge
+ACTUAL_SOC_FILL = ENTITIES.get("soc_fill")             # its history's fill where it has no statistic (core.fill_stat_gaps)
 ACTUAL_BATT_V = ENTITIES["batt_voltage"]                # V at the DC port: the rebalancing clock's top time
 # The heat topology (thermal.py). Read at solve time, frozen into the plan.
 THERMAL_ENABLED = "input_boolean.heating_emhass_enabled"
@@ -144,6 +145,19 @@ def _attr(entity_id, name):
         return (state.getattr(entity_id) or {}).get(name)
     except Exception:
         return None
+
+
+def _epex_forecast():
+    """The price forecast list: EpexPredictor at the EEX level (ENTITIES epex),
+    else EpexPredictor as issued (epex_raw) when that sensor holds no forecast."""
+    fc = _attr(ENTITIES["epex"], "forecast")
+    if fc:
+        return fc
+    raw = ENTITIES.get("epex_raw")
+    if raw:
+        log.warning("emhass_shadow: %s holds no forecast, using %s", ENTITIES["epex"], raw)
+        return _attr(raw, "forecast") or []
+    return []
 
 
 def _writer_live():
@@ -593,7 +607,7 @@ def _plan_day(dry_run=False):
     soc, soc_source = src["soc_pct"], src["soc_source"]
     inp = {"now": now.isoformat(), "tz": TZ_NAME, "base_url": BASE, "archive_dir": ARCHIVE, "dry_run": bool(dry_run),
            "np_today": _nordpool(today), "np_tomorrow": _nordpool(today + timedelta(days=1)),
-           "epex": _attr(ENTITIES["epex"], "forecast") or [],
+           "epex": _epex_forecast(),
            "solcast_today": _attr(ENTITIES["solcast_today"], "detailedForecast") or [],
            "solcast_tomorrow": _attr(ENTITIES["solcast_tomorrow"], "detailedForecast") or [],
            "solcast_day3": _attr(ENTITIES["solcast_day3"], "detailedForecast") or [],
@@ -656,7 +670,7 @@ def _plan_day(dry_run=False):
             "seconds", "archive_path", "prices_predicted", "soc_source", "load_source", "load_ref_days",
             "pv_split", "pv_micro_kwh", "pv_ese_gap_steps", "aux_cut_active", "aux_cut_ratio",
             "aux_cut_curtail_kwh", "aux_cut_aux_kwh", "aux_cut_steps",
-            "pv_p10_mix", "pv_p50_kwh", "pv_mixed_kwh", "knobs", "days_since_full", "thermal", "load_excluded_w")
+            "pv_p10_mix", "pv_p50_kwh", "pv_mixed_kwh", "knobs", "days_since_full", "thermal", "load_excluded_w", "drain")
     summary = {k: res.get(k) for k in keys}
     if not res.get("ok"):
         log.error(f"emhass: plan failed: {res.get('message')}")
@@ -679,7 +693,7 @@ def _plan_day(dry_run=False):
               pv_gap_steps=res["pv_gap_steps"], optim_status=res["optim_status"], cost_eur=res["cost_eur"],
               soc_source=soc_source, load_source=res.get("load_source"),
               load_ref_days=res.get("load_ref_days"), aux_cut_active=res.get("aux_cut_active"),
-              aux_cut_ratio=res.get("aux_cut_ratio"), thermal=res.get("thermal"))
+              aux_cut_ratio=res.get("aux_cut_ratio"), thermal=res.get("thermal"), drain=res.get("drain"))
     log.info(f"emhass: plan ok {dict(summary, thermal=_thermal_brief(summary.get('thermal')))}")
     return summary
 
@@ -694,8 +708,10 @@ def _actuals_15min(day, gap_upto=None):
     a = datetime.combine(day, datetime.min.time(), tzinfo=TZ).astimezone(timezone.utc)
     b = a + timedelta(days=2)                    # cover DST long days too
     try:
-        stats = task.executor(statistics_during_period, hass, a, b, set(DAY_SERIES.values()), "5minute", None,
-                              {"mean", "max"})
+        stats = task.executor(statistics_during_period, hass, a, b,
+                              set(DAY_SERIES.values()) | ({ACTUAL_SOC_FILL} if ACTUAL_SOC_FILL else set()),
+                              "5minute", None, {"mean", "max"})
+        stats = core.fill_stat_gaps(stats, ACTUAL_SOC, ACTUAL_SOC_FILL)
     except Exception as e:
         log.warning(f"emhass: actuals statistics fetch failed: {e}")
         return {}
@@ -744,8 +760,10 @@ def _window_actuals(t0, n):
     a = t0.astimezone(timezone.utc)
     b = a + timedelta(minutes=core.STEP_MIN * n)
     try:
-        stats = task.executor(statistics_during_period, hass, a, b, set(WINDOW_SERIES.values()), "5minute", None,
-                              {"mean", "max"})
+        stats = task.executor(statistics_during_period, hass, a, b,
+                              set(WINDOW_SERIES.values()) | ({ACTUAL_SOC_FILL} if ACTUAL_SOC_FILL else set()),
+                              "5minute", None, {"mean", "max"})
+        stats = core.fill_stat_gaps(stats, ACTUAL_SOC, ACTUAL_SOC_FILL)
     except Exception as e:
         log.warning(f"emhass: hindsight window fetch failed: {e}")
         return None

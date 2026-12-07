@@ -51,7 +51,7 @@ SCORES = os.path.join(ROOT, "scores.csv")
 ENT = {"pv_w": "sensor.total_pv_power", "load_w": "sensor.inverter_load_ups_power",
        "imp": "sensor.p1reader2_p1_reader_2_power_consumed",
        "exp": "sensor.p1reader2_p1_reader_2_power_returned",
-       "batt_dc_w": "sensor.inverter_battery_power", "soc_pct": "sensor.inverter_battery",
+       "batt_dc_w": "sensor.inverter_battery_power", "soc_pct": "sensor.battery_soc",
        "curtailed": "sensor.pv_curtailment_active", "micro_w": "sensor.inverter_microinverter_power"}
 MAX_GAPS = 8
 PV_CURTAIL_SOC_PCT = 95.0
@@ -85,6 +85,9 @@ def raw_stats() -> dict:
     if _RAW is None:
         with gzip.open(ACTUALS_5MIN, "rt", encoding="utf-8") as f:
             packed = json.load(f)
+        # Recorded in Sep 2026 under the BMS SOC; the wrapper reads the SOC as
+        # sensor.battery_soc since 2026-12-04 (plant "soc"), so the rows move there.
+        packed[ENT["soc_pct"]] = packed.pop("sensor.inverter_battery")
         _RAW = {eid: [{"start": r[0], "mean": r[1], "max": r[2]} for r in rows] for eid, rows in packed.items()}
     return _RAW
 

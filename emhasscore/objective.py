@@ -52,7 +52,16 @@ ETA_DC_AC_V2 = float(PLANT["inverter"]["eta_v2"]["dc_ac"])          # bridge inv
 ETA_AC_DC_V2 = float(PLANT["inverter"]["eta_v2"]["ac_dc"])          # bridge rectifying (AC -> port 95,1 % at 11,2 kW minus DC-DC)
 ETA_C_V2 = float(PLANT["inverter"]["eta_v2"]["charge"])              # DC-DC charge a 1,92 % + battery side 0,37 %
 ETA_D_V2 = float(PLANT["inverter"]["eta_v2"]["discharge"])              # DC-DC discharge a 1,93 % + battery side 0,37 %
+# Refit 2026-12-07 behind the physics_v3 knob (plant.py eta_v3): discharge on the
+# two-month refit, ac_dc without the DC-DC quadratic v2 counted twice.
+ETA_DC_AC_V3 = float(PLANT["inverter"]["eta_v3"]["dc_ac"])
+ETA_AC_DC_V3 = float(PLANT["inverter"]["eta_v3"]["ac_dc"])
+ETA_C_V3 = float(PLANT["inverter"]["eta_v3"]["charge"])
+ETA_D_V3 = float(PLANT["inverter"]["eta_v3"]["discharge"])
 GRID_CHARGE_AC_MAX_W = float(PLANT["inverter"]["grid_charge_ac_max_w"])   # grid-only charge: cells 10,92 kW = 11.300 x 0,990 x 0,977
+HOLD_DRAIN_W = float(PLANT["inverter"].get("hold_drain_w", 0.0))   # the pack's own drain while held idle in the dark (2026-12-04: ~66 W)
+DRAIN_RESOLVE_MIN = 0.002    # a margin under 0,2 % (~1,5 h held at the floor) solves once only
+DRAIN_MARGIN_MAX = 0.03      # the floor rises by at most 3 points (~22 h held)
 STANDBY_LOAD_W = float(PLANT["inverter"]["standby_load_w"])         # the Deye's own draw the UPS-load register does not see (97 W standby - ~25 W register over-read, 2026-10-09)
 
 # The battery side, cells <-> port (cable 2,55 mOhm + R_eff/3 + hysteresis):
@@ -125,6 +134,30 @@ def build_payload(t0, n, soc_init, soc_final, pv_w, buy, sell) -> dict:
             "soc_init": round(float(soc_init), 4), "soc_final": round(float(soc_final), 4),
             "pv_power_forecast": list(pv_w), "load_cost_forecast": list(buy),
             "prod_price_forecast": list(sell)}
+
+
+def drain_margin(rows, floor: float, drain_w: float = HOLD_DRAIN_W, cap_kwh: float = CAPACITY_KWH) -> float:
+    """How far a plan's own floor must rise so the REAL pack stays on the floor
+    (2026-12-04). EMHASS's SOC is charge minus discharge only. On a step the
+    plan keeps the battery idle (TOU hold) with no sun on the DC bus, the Deye
+    still runs itself from the pack (drain_w); the plan books that draw on the
+    grid through the standby in the load. The drain adds up step by step and
+    clears when the plan reaches full (the BMS clamps the real pack there too).
+    Returned: the worst shortfall under `floor` over the horizon, as a SOC
+    fraction, 0 to DRAIN_MARGIN_MAX. A discharging step carries the standby in
+    its load already; a charging step takes the draw from the charge source."""
+    if drain_w <= 0.0 or not rows:
+        return 0.0
+    step = drain_w * STEP_H / (cap_kwh * 1000.0)
+    drained = worst = 0.0
+    for r in rows:
+        soc = float(r["SOC_opt"])
+        if soc >= SOC_MAX - 0.005:
+            drained = 0.0
+        if abs(float(r.get("P_batt") or 0.0)) < 10.0 and float(r.get("P_PV") or 0.0) < STANDBY_LOAD_W:
+            drained += step
+        worst = max(worst, drained - (soc - floor))
+    return round(min(worst, DRAIN_MARGIN_MAX), 4)
 
 
 def step_cost(p_grid_w: float, buy: float, sell: float) -> float:
@@ -528,6 +561,9 @@ LIVE_KNOBS = {
     # the writer's bus -> port conversion. 0 = the June model. Archived with
     # every plan, so the writer compiles each step with its own plan's physics.
     "physics_v2": (0.0, "input_boolean.emhass_physics_v2"),
+    # The 2026-12-07 refit of the v2 plant (plant.py eta_v3). Acts only with
+    # physics_v2 on; 0 keeps the v2 etas.
+    "physics_v3": (0.0, "input_boolean.emhass_physics_v3"),
     # Temperature-scheduled conservatism (spec H, 2026-09-30): above the
     # ramp start the hurdle and the battery stress scale rise per degree, up to the
     # ramp end. The input is sensor.emhass_pack_temp_used, the 1 h mean of the
@@ -587,6 +623,19 @@ def is_v2(kn: dict | None) -> bool:
     2026-09-30) is the June model."""
     v = (kn or {}).get("physics_v2")
     return bool(v) and float(v) > 0.5
+
+
+def is_v3(kn: dict | None) -> bool:
+    """The 2026-12-07 refit: only on top of v2; a missing flag is v2."""
+    v = (kn or {}).get("physics_v3")
+    return is_v2(kn) and bool(v) and float(v) > 0.5
+
+
+def v2_etas(kn: dict | None) -> tuple[float, float, float, float]:
+    """(dc_ac, ac_dc, charge, discharge) a v2 solve posts: the refit under v3."""
+    if is_v3(kn):
+        return ETA_DC_AC_V3, ETA_AC_DC_V3, ETA_C_V3, ETA_D_V3
+    return ETA_DC_AC_V2, ETA_AC_DC_V2, ETA_C_V2, ETA_D_V2
 
 
 def temp_latch(prev: float | None, mean: float | None, band: float) -> float | None:
@@ -698,8 +747,9 @@ def apply_plant(payload: dict, kn: dict) -> dict:
     for k in PLANT_KEYS:
         payload.pop(k, None)
     if v2:
-        payload.update(inverter_efficiency_dc_ac=ETA_DC_AC_V2, inverter_efficiency_ac_dc=ETA_AC_DC_V2,
-                       battery_charge_efficiency=ETA_C_V2, battery_discharge_efficiency=ETA_D_V2,
+        dc_ac, ac_dc, eta_c, eta_d = v2_etas(kn)
+        payload.update(inverter_efficiency_dc_ac=dc_ac, inverter_efficiency_ac_dc=ac_dc,
+                       battery_charge_efficiency=eta_c, battery_discharge_efficiency=eta_d,
                        inverter_ac_input_max=GRID_CHARGE_AC_MAX_W)
     return payload
 

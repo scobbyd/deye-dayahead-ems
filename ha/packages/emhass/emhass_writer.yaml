@@ -188,7 +188,7 @@ automation:
             {{ state_attr('sensor.emhass_writer', 'intent') }}). Baseline restored.
 
   # SOC-FLOOR BACKSTOP. The writer's ceiling holds the discharge clamp at 0 A
-  # while the real SOC is under input_number.emhass_soc_kill (emhasscore/writer.py,
+  # while the real SOC (sensor.battery_soc) is under input_number.emhass_soc_kill (emhasscore/writer.py,
   # soc_floor_tripped), in every mode. This covers a dead writer: the dead man
   # above restores the baseline (discharge 240 A), so this runs 30 s after it
   # in the same 5-minute cycle and takes the clamp back to 0 A. It only ever
@@ -221,10 +221,16 @@ automation:
           {{ (as_timestamp(now()) - as_timestamp(states('sensor.emhass_writer_heartbeat'), 0)) > 1200 }}
       - condition: template
         value_template: >
-          {% set soc = states('sensor.inverter_battery') | float(-1) %}
+          {# The floor is on the counted SOC (sensor.battery_soc, 2026-12-04).
+             "Held" is what the Deye sees: program 6 SOC against ITS SOC,
+             the BMS one; 100 when the BMS SOC is missing (only the hold
+             value then counts as held). #}
+          {% set soc = states('sensor.battery_soc') | float(-1) %}
+          {% set bms = states('sensor.inverter_battery') | float(-1) %}
           {% set floor = states('input_number.emhass_soc_kill') | float(0) * 100 %}
           {% set p6 = states('number.inverter_program_6_soc') | float(-1) %}
-          {% set held = has_value('number.inverter_program_6_soc') and p6 >= soc
+          {% set held = has_value('number.inverter_program_6_soc')
+                        and p6 >= (bms if bms >= 0 else 100)
                         and is_state('switch.inverter_battery_grid_charging', 'off') %}
           {{ soc >= 0 and floor > 0 and soc < floor
              and ((is_state('input_boolean.emhass_writer_tou_levers', 'on') and not held)
@@ -292,7 +298,7 @@ automation:
                     Grid charging reads {{ states('switch.inverter_battery_grid_charging') }} at
                     {{ states('number.inverter_battery_grid_charging_current') }} A after the switch-off,
                     so program 6 SOC 100 was not written (it would grid charge). SOC
-                    {{ states('sensor.inverter_battery') }} %. Check the inverter.
+                    {{ states('sensor.battery_soc') }} %. Check the inverter.
         else:
           - action: number.set_value
             target:
@@ -303,7 +309,7 @@ automation:
         data:
           title: "Battery SOC floor: discharge stopped (backstop)"
           message: >
-            SOC {{ states('sensor.inverter_battery') }} % against a floor of
+            SOC {{ states('sensor.battery_soc') }} % against a floor of
             {{ (states('input_number.emhass_soc_kill') | float(0) * 100) | round(0) }} % and no writer tick
             since {{ states('sensor.emhass_writer_heartbeat') }}.
             {{ 'TOU hold set (grid charging off, Zero Export To Load, peak shaving on, program 6 SOC 100, program 6 power 12 000 W).'
@@ -456,4 +462,4 @@ automation:
             intent {{ state_attr('sensor.emhass_writer', 'intent') }}). Plan rule: active
             {{ state_attr('sensor.emhass_last_run', 'aux_cut_active') }}, curtailment/Growatt ratio
             {{ state_attr('sensor.emhass_last_run', 'aux_cut_ratio') }}. SOC
-            {{ states('sensor.inverter_battery') }} %, Growatt {{ states('sensor.inverter_microinverter_power') }} W.
+            {{ states('sensor.battery_soc') }} %, Growatt {{ states('sensor.inverter_microinverter_power') }} W.

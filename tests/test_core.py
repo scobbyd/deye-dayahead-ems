@@ -2544,17 +2544,17 @@ def test_load_series_repeats_the_same_clock_profile_on_the_day_after():
     assert shared and all(by_day[d1][k] == by_day[d2][k] for k in shared)
 
 
-def test_load_series_takes_the_median_so_one_odd_day_cannot_drag_it():
-    """Measured 2026-09-03: scaling the profile by the newest day's level made
-    the 195-287 step horizon worse (MAE 255 W against 224 W), so the forecast is
-    the plain per-slot median and a single hot day must not move it."""
+def test_load_series_takes_the_mean_with_a_glitch_held_to_the_ceiling():
+    """The per-slot MEAN since 2026-12-05 (the median ran ~0,6 kWh low per
+    4-hour block). A glitched day can move it, but only up to LOAD_MAX_W per
+    slot: one day at 50x lands as the ceiling, a seventh of it."""
     day = date(2026, 9, 2)
     days = load_days(day)
     days[day] = [v * 50 for v in days[day]]               # yesterday: a meter glitch
     t0, n = core.horizon(local(2026, 9, 3, 12, 5), AMS)
     out, _ = core.load_series(t0, n, AMS, days)
-    assert max(out) == pytest.approx(3000.0)
-    assert min(out) == pytest.approx(100.0)
+    assert max(out) == pytest.approx((6 * 3000.0 + core.LOAD_MAX_W) / 7, abs=0.1)
+    assert min(out) == pytest.approx((6 * 100.0 + 5000.0) / 7, abs=0.1)
 
 
 def test_load_series_needs_two_days_before_it_will_speak():

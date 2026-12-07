@@ -24,6 +24,9 @@ from .objective import (
     SOC_MAX,
     SOC_MIN,
     STANDBY_LOAD_W,
+    DRAIN_RESOLVE_MIN,
+    HOLD_DRAIN_W,
+    drain_margin,
     stress_costs,
 )
 from .addon import solve
@@ -335,6 +338,9 @@ def _archive_doc(t0: datetime, n: int, tz: str, soc: float, kn: dict, tf: dict,
             "seconds": out["seconds"], "payload": sol["payload"], "rows": sol["rows"], "last_run": sol["last_run"],
             "soc_source": out["soc_source"], "load_source": out["load_source"],
             "load_ref_days": out["load_ref_days"],
+            # the hold drain (2026-12-04): the margin read off the first plan and
+            # the floor the plan of record was solved on
+            **({"drain": out["drain"]} if "drain" in out else {}),
             **({"thermal": out["thermal"], "load_excluded_w": out.get("load_excluded_w", 0.0)}
                if "thermal" in out else {})}
 
@@ -413,7 +419,7 @@ def run_plan(inp: dict) -> dict:
     pv_gap_steps, pv_p10_mix, pv_p50_kwh, pv_mixed_kwh, load_source,
     load_ref_days, load_exact_steps (only with load_exact_w), pv_split, pv_ese_gap_steps, pv_micro_kwh, days_since_full,
     knobs, aux_cut_active, aux_cut_ratio, aux_cut_curtail_kwh, aux_cut_aux_kwh,
-    aux_cut_steps, optim_status, cost_eur, plan_ts, soc_source, archive_path,
+    aux_cut_steps, drain (the hold-drain margin, floor and second solve), optim_status, cost_eur, plan_ts, soc_source, archive_path,
     yesterday, today, next_day (compact slices; only when ok and not dry_run).
     Each early return carries the keys set up to that point.
     """
@@ -450,7 +456,12 @@ def run_plan(inp: dict) -> dict:
     if s is None:
         out.pop("_topo", None)
         return out
-    soc = min(max(float(inp["soc_pct"]) / 100.0, SOC_MIN), SOC_MAX)
+    # The start SOC clamps to the LIVE floor (knob emhass_soc_min), not the
+    # plant default: on the counted SOC (2026-12-04) the pack runs to ~4-5 %,
+    # under the plant's 10 %, and a clamp there handed the LP 5 points of
+    # charge the pack did not hold. A start under the live floor still clamps
+    # to it, so the LP's SOC >= floor stays feasible.
+    soc = min(max(float(inp["soc_pct"]) / 100.0, float(kn["soc_min"])), SOC_MAX)
     payload = _plan_payload(inp, t0, n, now, tz, soc, kn, s, buy, sell, out)
     deadline = solve_deadline(inp, t0)
     sol = _solve_with_cut(inp, t0, n, now, tz, kn, s, payload, out, deadline)
@@ -488,6 +499,30 @@ def run_plan(inp: dict) -> dict:
     out.pop("_topo", None)
     out.pop("_solve_status", None)
     out.pop("_timed_out", None)
+    # THE HOLD DRAIN, two-pass (2026-12-04, objective.drain_margin). The LP
+    # cannot carry the ~66 W the Deye takes from a held pack in the dark, so a
+    # plan that parks the pack on the floor for the night lands the real pack
+    # under it (12-04: 3,25 -> 2,62 % over 4,5 h held). The margin is read off
+    # this plan and the plan is solved once more with the floor raised by it;
+    # the second plan's own margin is not chased. The same (uncut) payload goes
+    # out again, so the Growatt cut is decided afresh. A failed or non-Optimal
+    # second solve leaves the first plan standing.
+    if sol is not None and HOLD_DRAIN_W > 0.0 and str(sol["rows"][0].get("optim_status", "")) == "Optimal":
+        floor = float(kn["soc_min"])
+        margin = drain_margin(sol["rows"], floor)
+        drain = {"w": HOLD_DRAIN_W, "margin": margin, "floor": floor, "resolve": None}
+        if margin >= DRAIN_RESOLVE_MIN:
+            o2 = {}
+            p2 = dict(payload, battery_minimum_state_of_charge=round(floor + margin, 4))
+            sol2 = _solve_with_cut(inp, t0, n, now, tz, kn, s, p2, o2, deadline)
+            out["seconds"] = round(float(out.get("seconds") or 0.0) + float(o2.get("seconds") or 0.0), 1)
+            if sol2 is not None and str(sol2["rows"][0].get("optim_status", "")) == "Optimal":
+                sol = sol2
+                drain.update(resolve="ok", floor=round(floor + margin, 4))
+                out.update({k: o2[k] for k in o2 if k.startswith("aux_cut_")})
+            else:
+                drain["resolve"] = o2.get("message") or "not Optimal"
+        out["drain"] = drain
     if sol is None:
         return out
     rows = sol["rows"]

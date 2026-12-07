@@ -510,7 +510,10 @@ def _emhass_writer_heat(value=None, **kwargs):
     # A crossing of the cut acts now, not at the next quarter hour (the SOC-floor pattern).
     temp, cut_c, _kw = _heat_cut()
     if _CEIL["heat"] is None:
-        return                     # the next cron tick sets the latch after a reload
+        # As the SOC floor: already over the cut after a reload ticks now.
+        if core.heat_cut_tripped(None, temp, cut_c):
+            emhass_writer_tick(yield_to_running=True)
+        return
     if core.heat_cut_tripped(_CEIL["heat"], temp, cut_c) != _CEIL["heat"]:
         emhass_writer_tick(yield_to_running=True)
 
@@ -521,7 +524,13 @@ def _emhass_writer_soc(value=None, **kwargs):
     # latch would change runs, so the SOC's own updates cost no writes.
     soc, floor_pct = _soc_floor()
     if _CEIL["soc_floor"] is None:
-        return                     # the next cron tick sets the latch after a reload
+        # After a reload the latch is unset until a tick sets it. A SOC already
+        # under the floor ticks now (2026-12-04: a reload at 19:04 left a
+        # planned export running at 3,6 % against a 4 % floor until the 19:15
+        # cron); above the floor the next cron tick sets the latch.
+        if core.soc_floor_tripped(None, soc, floor_pct):
+            emhass_writer_tick(yield_to_running=True)
+        return
     if core.soc_floor_tripped(_CEIL["soc_floor"], soc, floor_pct) != _CEIL["soc_floor"]:
         emhass_writer_tick(yield_to_running=True)
 

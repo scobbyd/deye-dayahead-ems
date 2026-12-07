@@ -316,8 +316,9 @@ def window_series(t0: datetime, n: int, stat_rows, gap_upto: int | None = None,
 # step, never which samples get copied.
 #
 # The fix is to build the shape here and pass it as load_power_forecast, which
-# also flips EMHASS to load_forecast_method 'list'. The forecast is the median
-# of the last LOAD_REF_DAYS days at the SAME wall-clock slot, and nothing else.
+# also flips EMHASS to load_forecast_method 'list'. The forecast is the MEAN
+# of the last LOAD_REF_DAYS days at the SAME wall-clock slot, and nothing else
+# (the median until 2026-12-05, see below).
 #
 # Measured 2026-09-03 over 56 origins spread across the clock, each scored on
 # every step of a real 195-287 step horizon against the recorded load:
@@ -331,7 +332,26 @@ def window_series(t0: datetime, n: int, stat_rows, gap_upto: int | None = None,
 # the daily LEVEL dominated by lag 1, autocorrelation +0,581 against +0,045 at
 # lag 7; on this horizon it made things worse and was dropped. No day-of-week
 # split either: at ~15 days of recorder history each weekday holds two samples.
+#
+# MEDIAN -> MEAN (2026-12-05, the site: "switch to the 7d avg"). The load is a low
+# base with short peaks, so the slot median sits under the slot mean, and the
+# planner saw less energy than the house drew. Replayed on VictoriaMetrics 15 s
+# load, 2026-09-03..12-04, 1.872 hourly origins to the end of the next day:
+#                       per 15 min        4-hour block energy
+#                       MAE     bias      MAE       bias      p90 |err|
+#   median, 7 days      388 W   -158 W    1,20 kWh  -0,63     2,93 kWh
+#   mean, 7 days        412 W    -21 W    1,18 kWh  -0,08     2,74 kWh
+#   mean, 14 days       396 W    -36 W    1,15 kWh  -0,14     2,71 kWh
+# The median wins the single quarter (it ignores the peaks); the battery plan
+# lives on the energy over hours, where it ran ~3,8 kWh a day short.
 LOAD_REF_DAYS = 7
+
+# A mean, unlike the median, carries a glitched reading into the slot for a
+# week, so each day's value is held to a physical ceiling first: the house
+# cannot draw more than the grid limit (17,25 kW) plus a margin. The worst
+# real 15 s readings since 2026-09-02 are ~20 kW for 90 s; a Modbus 65.535 W
+# or a scaled day would otherwise land whole.
+LOAD_MAX_W = 25000.0
 
 
 LOAD_MIN_REF_DAYS = 2
@@ -349,7 +369,8 @@ def _median(vals) -> float:
 
 
 def load_profile(day_series: dict, tz: str) -> dict:
-    """Median W per wall-clock 15-minute slot across the given days.
+    """Mean W per wall-clock 15-minute slot across the given days (the median
+    until 2026-12-05: it ran ~0,6 kWh low per 4-hour block, see LOAD_REF_DAYS).
 
     day_series maps a date to that day's values counted from local midnight,
     exactly what fifteen_min_series returns, so a DST day carries 92 or 100
@@ -361,8 +382,8 @@ def load_profile(day_series: dict, tz: str) -> dict:
         if not vals:
             continue
         for t, v in zip(step_times(datetime.combine(day, time(0), tzinfo=z), len(vals)), vals):
-            buckets.setdefault(_slot(t), []).append(v)
-    return {k: _median(v) for k, v in buckets.items()}
+            buckets.setdefault(_slot(t), []).append(min(max(v, 0.0), LOAD_MAX_W))
+    return {k: sum(v) / len(v) for k, v in buckets.items()}
 
 
 def load_series(t0, n, tz, day_series, now_w=None, exclude_days=None, exclude_now_w=None) -> tuple[list | None, dict]:
